@@ -48,9 +48,9 @@ export default function Tabs({ account, onAccount, email, onLogout }: { account:
         );
       })}
       <div className="sidebar-bottom">
-        {/* Claude 連携は設定の奥ではなく、メールの1つ上に置く（DECISIONS 2026-11-01） */}
+        {/* Claude/Codex 連携は設定の奥ではなく、メールの1つ上に置く（DECISIONS 2026-11-01） */}
         <button type="button" className="tab sidebar-claude" aria-current={pathname === "/app/claude" ? "page" : undefined} onClick={() => navigate("/app/claude")}>
-          <SparkIcon size={17} /><span className="nav-desktop-label">Claude 連携</span>
+          <SparkIcon size={17} /><span className="nav-desktop-label">Claude/Codex 連携</span>
         </button>
         <div className="sidebar-user"><span className="account-avatar">{email?.slice(0,1).toUpperCase() ?? "U"}</span><span>{email}</span><button className="icon-btn" title="ログアウト" aria-label="ログアウト" onClick={onLogout}>↪</button></div></div>
     </nav>

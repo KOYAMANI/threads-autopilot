@@ -621,7 +621,7 @@ function QueueRow({
             <span className={`tag tag-${item.status}`}>{STATUS_LABEL[item.status] ?? item.status}</span>
             {item.comments.length > 0 && <span className="tag">ツリー {item.comments.length + 1}段</span>}
             {item.source === "autopilot" && <span className="tag tag-link">自動</span>}
-            {item.source === "claude" && <span className="tag">Claude</span>}
+            {item.source === "claude" && <span className="tag">Claude</span>}{item.source === "codex" && <span className="tag">Codex</span>}
           </div>
           <div className="row-with-media">
             <div className="row-text">{item.body || "（本文なし）"}</div>
@@ -718,7 +718,7 @@ function QueueViewer({
                 : `${mdhm(when, tz)} に作成`}
           </span>
           {item.source === "autopilot" && <span className="tag tag-link">自動</span>}
-          {item.source === "claude" && <span className="tag">Claude</span>}
+          {item.source === "claude" && <span className="tag">Claude</span>}{item.source === "codex" && <span className="tag">Codex</span>}
         </>
       }
       segments={[

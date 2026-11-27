@@ -228,7 +228,7 @@ export type QueueStatus =
   | "cancelled";
 
 /** `claude` は Claude 連携（MCP）から作った行（DECISIONS 2026-11-01） */
-export type QueueSource = "manual" | "autopilot" | "recycle" | "claude";
+export type QueueSource = "manual" | "autopilot" | "recycle" | "claude" | "codex";
 export type ReplyControl = "everyone" | "accounts_you_follow" | "mentioned_only";
 
 /** `done` のときだけ付く、実際に出た投稿の数字（SPEC §7.4「`done` は `posts` の数字を結合」）。 */
@@ -459,20 +459,29 @@ export type AiReviseResponse = { candidate: AiCandidate };
 
 /* ── Claude 連携（MCP。DECISIONS「Claude 連携」） ───── */
 
-export type ClaudeConnectionResponse = {
-  /** サーバー側の準備（OAUTH_KV）ができているか */
-  configured: boolean;
-  /** claude.ai から許可済みの接続があるか */
+/** つないでくる AI。MCP の入口は同じで、許可した相手（OAuth のクライアント）で見分ける */
+export type AiClient = "claude" | "codex";
+export const AI_CLIENTS: readonly AiClient[] = ["claude", "codex"];
+
+export type AiClientConnection = {
+  /** 許可済みの接続があるか */
   connected: boolean;
   /** 最後に許可画面で「許可する」が押された時刻（UTC）。接続が無ければ null */
   authorizedAt: string | null;
   /**
-   * その許可のあと、claude.ai から最後に呼ばれた時刻（initialize かツール。UTC）。
-   * これが入っていれば接続完了。許可だけで null なら、claude.ai 側のトークン交換がまだか失敗している
+   * その許可のあと、その AI から最後に呼ばれた時刻（initialize かツール。UTC）。
+   * これが入っていれば接続完了。許可だけで null なら、AI 側のトークン交換がまだか失敗している
    */
   verifiedAt: string | null;
-  /** claude.ai の「MCPサーバーURL」に入れる値 */
+};
+
+export type ClaudeConnectionResponse = {
+  /** サーバー側の準備（OAUTH_KV）ができているか */
+  configured: boolean;
+  /** claude.ai の「MCPサーバーURL」・Codex の `--url` に入れる値 */
   mcpUrl: string;
+  claude: AiClientConnection;
+  codex: AiClientConnection;
 };
 
 /* ── オートパイロット（SPEC §7.7 / §9） ─────────────── */

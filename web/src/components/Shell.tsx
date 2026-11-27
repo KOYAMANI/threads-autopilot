@@ -119,7 +119,7 @@ export default function Shell() {
               navigate("/app/claude");
             }}
           >
-            Claude 連携
+            Claude/Codex 連携
           </button>
           <p className="muted" style={{ padding: "0 var(--sp)" }}>
             {data?.user.email}

@@ -94,3 +94,19 @@
 .claude-sub { margin: 1.25rem 0 .5rem; font-size: .8125rem; font-weight: 650; color: var(--ink2); }
 .claude-examples { list-style: none; margin: 0; padding: 0; display: grid; gap: .5rem; }
 .claude-examples code { white-space: normal; font-family: inherit; }
+
+/* Claude / Codex のタブ（見た目は .pick-source）。つながっている方に緑の点 */
+.claude-tabs { max-width: 22rem; }
+.claude-tabs [role="tab"] { display: inline-flex; align-items: center; justify-content: center; gap: .45rem; }
+.claude-tab-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--line2); }
+.claude-tab-dot.is-on { background: var(--ok); }
+
+/* ターミナルの絵（Codex）。端末らしく黒地。本物と見分けられるよう、外は .claude-figure の薄い地 */
+.claude-term-frame { padding-bottom: 0; overflow: hidden; }
+.claude-term {
+  margin: 0 -1.1rem; padding: .75rem 1rem; background: #151515; color: #e8e8e2;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .75rem; line-height: 1.8;
+  overflow-x: auto; white-space: pre;
+}
+.claude-term .p { color: #7bd88f; }
+.claude-term .c { color: #8f8f88; }

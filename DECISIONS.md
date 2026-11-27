@@ -663,3 +663,4 @@ claude.ai のカスタムコネクタ（Remote MCP）から、投稿の作成・
 - 画像があれば本文・コメントが空でも出せる。文字も画像も無いコメントは送る前に詰める（画像の並びも合わせて詰める）
 - R2 の画像は今は消さない（投稿済みの一覧で表示に使うため）。容量が問題になったら、投稿済み・削除済みの行から外れたものを消す掃除を足す
 - アカウントの上限を3件から10個に引き上げた（2026-11-02、ユーザーの指示。全員同じ）。上限は `@tap/shared` の `ACCOUNT_LIMIT` 1つにまとめ、設定画面の表示もそれを読む。かんたん接続で失敗したときは、エラーコードを `/connect?reason=` に渡して理由を出す（上限超えが「権限を確かめて」に見えていた）
+- 2026-11-27 Codex 連携を足す（ユーザー指示）。入口の名前は「Claude/Codex 連携」、画面は上のタブで Claude と Codex を切り替える（`?ai=codex`）。MCP の URL と OAuth は Claude と同じものを使い、Codex はターミナルで `codex mcp add suremate --url …/mcp` → `codex mcp login suremate` → 許可 → Codex を開き直す。どの AI かは OAuth クライアントの名前（codex / claude）で見分け、名前で分からず戻り先がこの端末なら Codex。許可の metadata・props と監査ログに `client` を残し、接続の状態と解除は AI ごと（`DELETE /claude/connection?client=`）。Codex が作った予約は source `codex`（「Codex」の印）。Codex に登録する名前はターミナルで打ちやすい英字の `suremate`

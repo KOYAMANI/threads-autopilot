@@ -37,13 +37,18 @@ function cookiePairs(res: Response): string[] {
   return res.headers.getSetCookie().map(c => c.split(";")[0]!);
 }
 
-async function registerClient(): Promise<string> {
+/** `codex mcp login` と同じ形（この端末の 127.0.0.1 で受ける） */
+const CODEX = { name: "Codex", redirect: "http://127.0.0.1:53682/callback" };
+type ClientOpts = { name: string; redirect: string };
+const CLAUDE: ClientOpts = { name: "Claude", redirect: REDIRECT };
+
+async function registerClient(opts: ClientOpts = CLAUDE): Promise<string> {
   const res = await call("/oauth/register", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
-      client_name: "Claude",
-      redirect_uris: [REDIRECT],
+      client_name: opts.name,
+      redirect_uris: [opts.redirect],
       token_endpoint_auth_method: "none",
       grant_types: ["authorization_code", "refresh_token"],
       response_types: ["code"],
@@ -53,16 +58,16 @@ async function registerClient(): Promise<string> {
   return ((await res.json()) as { client_id: string }).client_id;
 }
 
-type Consent = { clientId: string; verifier: string; handle: string; cookies: string[]; html: string };
+type Consent = { clientId: string; verifier: string; handle: string; cookies: string[]; html: string; redirect: string };
 
-async function startConsent(): Promise<Consent> {
-  const clientId = await registerClient();
+async function startConsent(opts: ClientOpts = CLAUDE): Promise<Consent> {
+  const clientId = await registerClient(opts);
   const verifier = b64url(crypto.getRandomValues(new Uint8Array(32)));
   const challenge = b64url(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier)));
   const q = new URLSearchParams({
     response_type: "code",
     client_id: clientId,
-    redirect_uri: REDIRECT,
+    redirect_uri: opts.redirect,
     code_challenge: challenge,
     code_challenge_method: "S256",
     state: "st-1",
@@ -74,7 +79,7 @@ async function startConsent(): Promise<Consent> {
   expect(res.status).toBe(200);
   const handle = /name="handle" value="([^"]+)"/.exec(html)?.[1];
   expect(handle).toBeTruthy();
-  return { clientId, verifier, handle: handle!, cookies: cookiePairs(res), html };
+  return { clientId, verifier, handle: handle!, cookies: cookiePairs(res), html, redirect: opts.redirect };
 }
 
 function submitConsent(consent: Consent, sid: string | null, decision = "approve"): Promise<Response> {
@@ -91,12 +96,12 @@ function submitConsent(consent: Consent, sid: string | null, decision = "approve
 }
 
 /** 許可からトークン取得まで。返すのはアクセストークン。 */
-async function connect(cookie: string): Promise<string> {
-  const consent = await startConsent();
+async function connect(cookie: string, opts: ClientOpts = CLAUDE): Promise<string> {
+  const consent = await startConsent(opts);
   const approved = await submitConsent(consent, cookie);
   expect(approved.status).toBe(302);
   const location = new URL(approved.headers.get("Location")!);
-  expect(`${location.origin}${location.pathname}`).toBe(REDIRECT);
+  expect(`${location.origin}${location.pathname}`).toBe(consent.redirect);
   expect(location.searchParams.get("state")).toBe("st-1");
   const code = location.searchParams.get("code")!;
 
@@ -106,7 +111,7 @@ async function connect(cookie: string): Promise<string> {
     body: new URLSearchParams({
       grant_type: "authorization_code",
       code,
-      redirect_uri: REDIRECT,
+      redirect_uri: consent.redirect,
       client_id: consent.clientId,
       code_verifier: consent.verifier,
       resource: `${ORIGIN}/mcp`,
@@ -244,15 +249,16 @@ describe("Claude 連携: 接続", () => {
     const token = await connect(u.cookie);
     expect((await api("GET", "/api/claude/connection", { cookie: u.cookie })).body.data).toMatchObject({
       configured: true,
-      connected: true,
       mcpUrl: `${ORIGIN}/mcp`,
+      claude: { connected: true },
+      codex: { connected: false },
     });
 
     const off = await api("DELETE", "/api/claude/connection", { cookie: u.cookie });
     expect(off.status).toBe(200);
     expect(off.body.data.revoked).toBeGreaterThan(0);
     expect((await rpc(token, "tools/list")).status).toBe(401);
-    expect((await api("GET", "/api/claude/connection", { cookie: u.cookie })).body.data.connected).toBe(false);
+    expect((await api("GET", "/api/claude/connection", { cookie: u.cookie })).body.data.claude.connected).toBe(false);
   });
 
   it("接続の完了は、許可のあと claude.ai から initialize が届いた時点（他人の呼び出しでは完了しない）", async () => {
@@ -260,7 +266,7 @@ describe("Claude 連携: 接続", () => {
     const other = await registerUser();
     const token = await connect(u.cookie);
     const otherToken = await connect(other.cookie);
-    const status = async () => (await api("GET", "/api/claude/connection", { cookie: u.cookie })).body.data;
+    const status = async () => (await api("GET", "/api/claude/connection", { cookie: u.cookie })).body.data.claude;
 
     // 許可しただけ: authorizedAt は入り、verifiedAt はまだ
     const before = await status();
@@ -281,6 +287,36 @@ describe("Claude 連携: 接続", () => {
     // 解除すると両方 null に戻る
     await api("DELETE", "/api/claude/connection", { cookie: u.cookie });
     expect(await status()).toMatchObject({ connected: false, authorizedAt: null, verifiedAt: null });
+  });
+
+  it("Codex の許可は Codex として数え、解除は AI ごとに別々にできる", async () => {
+    const u = await setupUser("codex");
+    const status = async () => (await api("GET", "/api/claude/connection", { cookie: u.cookie })).body.data;
+
+    const consent = await startConsent(CODEX);
+    expect(consent.html).toContain("Codex と連携しますか？");
+
+    const claudeToken = await connect(u.cookie);
+    const codexToken = await connect(u.cookie, CODEX);
+    expect((await initialize(codexToken)).status).toBe(200);
+    const both = await status();
+    expect(both.claude).toMatchObject({ connected: true, verifiedAt: null });
+    expect(both.codex.connected).toBe(true);
+    expect(both.codex.verifiedAt).toBeTruthy();
+
+    // Codex が作った下書きには Codex の印
+    const made = await tool(codexToken, "create_drafts", { account: "demo_test", posts: [{ body: "Codex から書いた下書きです" }] });
+    expect(made.isError).toBe(false);
+    expect((await queueRows(u.accountId)).map((r) => r.source)).toEqual(["codex"]);
+
+    expect((await api("DELETE", "/api/claude/connection?client=nope", { cookie: u.cookie })).status).toBe(400);
+    const off = await api("DELETE", "/api/claude/connection?client=codex", { cookie: u.cookie });
+    expect(off.body.data.revoked).toBe(1);
+    expect((await rpc(codexToken, "tools/list")).status).toBe(401);
+    expect((await rpc(claudeToken, "tools/list")).status).toBe(200);
+    const after = await status();
+    expect(after.codex).toMatchObject({ connected: false, authorizedAt: null, verifiedAt: null });
+    expect(after.claude.connected).toBe(true);
   });
 
   it("ライセンスが失効したユーザーのトークンは弾く", async () => {

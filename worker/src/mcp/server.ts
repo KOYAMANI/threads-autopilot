@@ -126,6 +126,8 @@ export function buildMcpServer(ctx: McpRequestContext): McpServer {
   const ops: QueueOpsContext = { env, db, budget: ctx.budget };
   const appOrigin = env.APP_ORIGIN.replace(/\/+$/, "");
   const queueLink = `${appOrigin}/app/queue`;
+  /** 監査ログ。どの AI から呼ばれたかを添える（連携の画面の「最後に使った日時」を AI ごとに出す） */
+  const log = (detail: Record<string, unknown>) => audit(db, userId, "claude_mcp", { ...detail, client: ctx.client });
 
   const server = new McpServer(
     { name: "threads-autopilot", version: APP_VERSION },
@@ -241,7 +243,7 @@ export function buildMcpServer(ctx: McpRequestContext): McpServer {
         const schedule = await loadPostingSchedule(db, a);
         accounts.push({ account: a.username, timezone: a.timezone, postingSlots: schedule.times, canSchedule: canPublishAccount(a) });
       }
-      await audit(db, userId, "claude_mcp", { tool: "list_accounts", count: accounts.length });
+      await log({ tool: "list_accounts", count: accounts.length });
       return text({ accounts });
     },
   );
@@ -260,7 +262,7 @@ export function buildMcpServer(ctx: McpRequestContext): McpServer {
       if (!account) return noAccount(name);
       const constraints = await constraintsFor(db, account);
       const examples = await topTemplates(db, account.id);
-      await audit(db, userId, "claude_mcp", { tool: "get_writing_guide", accountId: account.id });
+      await log({ tool: "get_writing_guide", accountId: account.id });
       return text({
         account: account.username,
         system: systemPrompt(constraints),
@@ -310,7 +312,7 @@ export function buildMcpServer(ctx: McpRequestContext): McpServer {
         ...statuses,
         limit,
       );
-      await audit(db, userId, "claude_mcp", { tool: "list_queue", accountId: account.id, status, count: rows.length });
+      await log({ tool: "list_queue", accountId: account.id, status, count: rows.length });
       return text({ account: account.username, timezone: account.timezone, items: rows.map((r) => itemSummary(r, account.timezone)), appLink: queueLink });
     },
   );
@@ -325,7 +327,7 @@ export function buildMcpServer(ctx: McpRequestContext): McpServer {
     },
     async ({ id }) => {
       const hit = await ownItem(id);
-      await audit(db, userId, "claude_mcp", { tool: "get_queue_item", queueId: hit?.row.id ?? null });
+      await log({ tool: "get_queue_item", queueId: hit?.row.id ?? null });
       if (!hit) return noItem();
       return text(itemDetail(hit.row, hit.account));
     },
@@ -345,7 +347,7 @@ export function buildMcpServer(ctx: McpRequestContext): McpServer {
       if (!account) return noAccount(name);
       const now = new Date();
       const slots = await availablePostingSlots(db, account, now, { untilMs: now.getTime() + days * DAY_MS, horizonDays: days });
-      await audit(db, userId, "claude_mcp", { tool: "list_open_slots", accountId: account.id, days, count: slots.length });
+      await log({ tool: "list_open_slots", accountId: account.id, days, count: slots.length });
       return text({
         account: account.username,
         timezone: account.timezone,
@@ -373,7 +375,7 @@ export function buildMcpServer(ctx: McpRequestContext): McpServer {
       if (!account) return noAccount(name);
       const dash = await computeDashboard(db, account, PERIOD_DAYS[period]);
       const posts = [...dash.posts].sort((a, b) => b[sort] - a[sort] || b.postedAt.localeCompare(a.postedAt)).slice(0, limit);
-      await audit(db, userId, "claude_mcp", { tool: "list_posts", accountId: account.id, period, sort, count: posts.length });
+      await log({ tool: "list_posts", accountId: account.id, period, sort, count: posts.length });
       return text({
         account: account.username,
         period,
@@ -409,7 +411,7 @@ export function buildMcpServer(ctx: McpRequestContext): McpServer {
       if (!account) return noAccount(name);
       const d = await computeDashboard(db, account, PERIOD_DAYS[period]);
       const rate = (n: number, of: number) => (of > 0 ? Math.round((n / of) * 1000) / 10 : 0);
-      await audit(db, userId, "claude_mcp", { tool: "get_analytics", accountId: account.id, period });
+      await log({ tool: "get_analytics", accountId: account.id, period });
       return text({
         account: account.username,
         period,
@@ -448,22 +450,22 @@ export function buildMcpServer(ctx: McpRequestContext): McpServer {
         return list.length ? [`${i + 1}件目: ${list.join(" / ")}`] : [];
       });
       if (problems.length) {
-        await audit(db, userId, "claude_mcp", { tool: "create_drafts", accountId: account.id, count: posts.length, saved: false });
+        await log({ tool: "create_drafts", accountId: account.id, count: posts.length, saved: false });
         return error("検査に通らなかったので、1件も保存していません。次を直して、もう一度送ってください。\n" + problems.join("\n"));
       }
       const undo: Undo[] = [];
       const saved: QueueRow[] = [];
       for (const p of posts) {
-        const res = await createQueueItem(ops, account, { status: "draft", body: p.body, comments: cleanComments(p.comments), source: "claude" });
+        const res = await createQueueItem(ops, account, { status: "draft", body: p.body, comments: cleanComments(p.comments), source: ctx.client });
         if (!res.ok) {
           await rollback(account, undo);
-          await audit(db, userId, "claude_mcp", { tool: "create_drafts", accountId: account.id, count: posts.length, saved: false });
+          await log({ tool: "create_drafts", accountId: account.id, count: posts.length, saved: false });
           return error(`保存できなかったので、1件も保存していません: ${opMessage(res)}`);
         }
         undo.push({ kind: "created", id: res.value.row.id });
         saved.push(res.value.row);
       }
-      await audit(db, userId, "claude_mcp", { tool: "create_drafts", accountId: account.id, count: saved.length, saved: true, ids: saved.map((r) => r.id) });
+      await log({ tool: "create_drafts", accountId: account.id, count: saved.length, saved: true, ids: saved.map((r) => r.id) });
       return text({ account: account.username, drafts: saved.map((r) => ({ id: r.id, status: r.status })), appLink: queueLink });
     },
   );
@@ -489,7 +491,7 @@ export function buildMcpServer(ctx: McpRequestContext): McpServer {
       if (!account) return noAccount(name);
       const tz = account.timezone;
       const fail = async (message: string) => {
-        await audit(db, userId, "claude_mcp", { tool: "schedule_posts", accountId: account.id, count: posts.length, saved: false });
+        await log({ tool: "schedule_posts", accountId: account.id, count: posts.length, saved: false });
         return error(message);
       };
       if (!canPublishAccount(account)) return fail("このアカウントは Threads API の連携が切れているので予約できません。アプリの設定でつなぎ直してください。");
@@ -552,8 +554,8 @@ export function buildMcpServer(ctx: McpRequestContext): McpServer {
               ? { status: "scheduled", scheduledAt: plan.at, ...(reserveSlot ? { reserveSlot: true } : {}), ...(posts[plan.index]!.comments ? { comments: plan.comments } : {}) }
               : { status: "next_slot", ...(posts[plan.index]!.comments ? { comments: plan.comments } : {}) }) satisfies PatchQueueRequest)
           : await createQueueItem(ops, account, plan.at
-              ? { status: "scheduled", scheduledAt: plan.at, ...(reserveSlot ? { reserveSlot: true } : {}), body: plan.body, comments: plan.comments, source: "claude" }
-              : { status: "next_slot", body: plan.body, comments: plan.comments, source: "claude" });
+              ? { status: "scheduled", scheduledAt: plan.at, ...(reserveSlot ? { reserveSlot: true } : {}), body: plan.body, comments: plan.comments, source: ctx.client }
+              : { status: "next_slot", body: plan.body, comments: plan.comments, source: ctx.client });
         if (!res.ok) {
           await rollback(account, undo);
           return fail(`${plan.index + 1}件目を予約できなかったので、1件も予約していません: ${opMessage(res)}`);
@@ -568,7 +570,7 @@ export function buildMcpServer(ctx: McpRequestContext): McpServer {
         const row = done.get(p.index)!;
         return { id: row.id, status: row.status, at: localTime(row.scheduled_at, tz), atUtc: row.scheduled_at, slot: !p.at };
       });
-      await audit(db, userId, "claude_mcp", { tool: "schedule_posts", accountId: account.id, count: items.length, saved: true, ids: items.map((i) => i.id) });
+      await log({ tool: "schedule_posts", accountId: account.id, count: items.length, saved: true, ids: items.map((i) => i.id) });
       return text({
         account: account.username,
         timezone: tz,
@@ -591,7 +593,7 @@ export function buildMcpServer(ctx: McpRequestContext): McpServer {
     async ({ id, body, comments, at }) => {
       const hit = await ownItem(id);
       const fail = async (message: string) => {
-        await audit(db, userId, "claude_mcp", { tool: "update_queue_item", queueId: hit?.row.id ?? null, saved: false });
+        await log({ tool: "update_queue_item", queueId: hit?.row.id ?? null, saved: false });
         return error(message);
       };
       if (!hit) return noItem();
@@ -617,7 +619,7 @@ export function buildMcpServer(ctx: McpRequestContext): McpServer {
       }
       const res = await updateQueueItem(ops, account, row.id, patch);
       if (!res.ok) return fail(`保存できませんでした: ${opMessage(res)}`);
-      await audit(db, userId, "claude_mcp", { tool: "update_queue_item", queueId: row.id, saved: true });
+      await log({ tool: "update_queue_item", queueId: row.id, saved: true });
       return text({ ...itemDetail(res.value, account), appLink: queueLink });
     },
   );
@@ -633,7 +635,7 @@ export function buildMcpServer(ctx: McpRequestContext): McpServer {
     async ({ id }) => {
       const hit = await ownItem(id);
       const fail = async (message: string) => {
-        await audit(db, userId, "claude_mcp", { tool: "cancel_queue_item", queueId: hit?.row.id ?? null, saved: false });
+        await log({ tool: "cancel_queue_item", queueId: hit?.row.id ?? null, saved: false });
         return error(message);
       };
       if (!hit) return noItem();
@@ -641,7 +643,7 @@ export function buildMcpServer(ctx: McpRequestContext): McpServer {
       if (!["scheduled", "pending_approval"].includes(row.status)) return fail(`この投稿は予約中ではありません（いまは ${row.status}）。`);
       const res = await updateQueueItem(ops, account, row.id, { status: "draft" });
       if (!res.ok) return fail(`取り消せませんでした: ${opMessage(res)}`);
-      await audit(db, userId, "claude_mcp", { tool: "cancel_queue_item", queueId: row.id, saved: true });
+      await log({ tool: "cancel_queue_item", queueId: row.id, saved: true });
       return text({ ...itemDetail(res.value, account), note: "予約を取り消して下書きに戻しました。", appLink: queueLink });
     },
   );
@@ -657,7 +659,7 @@ export function buildMcpServer(ctx: McpRequestContext): McpServer {
     async ({ id }) => {
       const hit = await ownItem(id);
       const fail = async (message: string) => {
-        await audit(db, userId, "claude_mcp", { tool: "delete_draft", queueId: hit?.row.id ?? null, saved: false });
+        await log({ tool: "delete_draft", queueId: hit?.row.id ?? null, saved: false });
         return error(message);
       };
       if (!hit) return noItem();
@@ -665,7 +667,7 @@ export function buildMcpServer(ctx: McpRequestContext): McpServer {
       if (row.status !== "draft" && row.status !== "cancelled") return fail(`下書きではないので削除していません（いまは ${row.status}）。予約中なら先に cancel_queue_item で下書きに戻してください。`);
       const res = await deleteQueueItem(db, account, row.id);
       if (!res.ok) return fail(`削除できませんでした: ${opMessage(res)}`);
-      await audit(db, userId, "claude_mcp", { tool: "delete_draft", queueId: row.id, saved: true });
+      await log({ tool: "delete_draft", queueId: row.id, saved: true });
       return text({ id: row.id, deleted: true });
     },
   );
@@ -681,7 +683,7 @@ export function buildMcpServer(ctx: McpRequestContext): McpServer {
     async ({ id, at }) => {
       const hit = await ownItem(id);
       const fail = async (message: string) => {
-        await audit(db, userId, "claude_mcp", { tool: "retry_failed", queueId: hit?.row.id ?? null, saved: false });
+        await log({ tool: "retry_failed", queueId: hit?.row.id ?? null, saved: false });
         return error(message);
       };
       if (!hit) return noItem();
@@ -695,7 +697,7 @@ export function buildMcpServer(ctx: McpRequestContext): McpServer {
       }
       const res = await updateQueueItem(ops, account, row.id, patch);
       if (!res.ok) return fail(`予約し直せませんでした: ${opMessage(res)}`);
-      await audit(db, userId, "claude_mcp", { tool: "retry_failed", queueId: row.id, saved: true });
+      await log({ tool: "retry_failed", queueId: row.id, saved: true });
       return text({ ...itemDetail(res.value, account), note: "この日時に Threads へ公開されます。", appLink: queueLink });
     },
   );
@@ -712,14 +714,14 @@ export function buildMcpServer(ctx: McpRequestContext): McpServer {
     async ({ id }) => {
       const hit = await ownItem(id);
       const fail = async (message: string) => {
-        await audit(db, userId, "claude_mcp", { tool: "publish_now", queueId: hit?.row.id ?? null, saved: false });
+        await log({ tool: "publish_now", queueId: hit?.row.id ?? null, saved: false });
         return error(message);
       };
       if (!hit) return noItem();
       const { account, row } = hit;
       const res = await publishQueueItemNow(ops, account, row.id);
       if (!res.ok) return fail(`投稿できませんでした: ${opMessage(res)}`);
-      await audit(db, userId, "claude_mcp", { tool: "publish_now", queueId: row.id, saved: true });
+      await log({ tool: "publish_now", queueId: row.id, saved: true });
       return text({ ...itemDetail(res.value, account), note: "今すぐ投稿する予約に入れました。1分ほどで Threads に出ます。", appLink: queueLink });
     },
   );
