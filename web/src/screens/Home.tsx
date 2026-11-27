@@ -54,8 +54,11 @@ const METRICS: Array<{ key: MetricKey; label: string }> = [
 /** 「型にして作る」「リライト」で Create に渡す下敷き（SPEC §12.3）。 */
 export type CreatePreset = {
   mode: "template" | "rewrite";
-  postId: string;
+  /** 取り込み済みの投稿の ID（`posts.id`）。まだ取り込まれていない投稿なら無く、`reference` を貼り付けとして使う */
+  postId?: string;
   text: string;
+  /** `postId` が無いときのツリー全体（投稿を空行で区切る。貼り付けと同じ形） */
+  reference?: string;
 };
 
 export default function Home() {

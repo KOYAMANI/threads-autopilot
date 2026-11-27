@@ -180,7 +180,12 @@ export default function Queue() {
   }
 
   function toCreate(item: QueueItem) {
-    const preset: CreatePreset = { mode: "rewrite", postId: item.id, text: item.body };
+    // リライト元は出た投稿の ID（予約の ID では `posts` に見つからない）。数字が付いていない = まだ取り込まれて
+    // いないので、予約に残っている本文と続きを貼り付けとして渡す
+    const postId = item.metrics?.postId;
+    const preset: CreatePreset = postId
+      ? { mode: "rewrite", postId, text: item.body }
+      : { mode: "rewrite", text: item.body, reference: [item.body, ...item.comments].filter((t) => t.trim() !== "").join("\n\n") };
     setSheet(null);
     setOpenId(null);
     navigate("/app/create", { state: { preset } });

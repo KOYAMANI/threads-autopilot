@@ -121,8 +121,8 @@ export default function Create() {
   );
   /** 選んだ投稿そのもの（ツリーの縮小表示と「全文を見る」に使う）。下敷きで入ったときは無い */
   const [pickedPost, setPickedPost] = useCreateSessionState<Record<string, PostSummary>>(acc, "pickedPost", {});
-  const [referenceOrigin, setReferenceOrigin] = useCreateSessionState<"own" | "paste">(acc, "referenceOrigin", "own");
-  const [referenceText, setReferenceText] = useCreateSessionState(acc, "referenceText", "");
+  const [referenceOrigin, setReferenceOrigin] = useCreateSessionState<"own" | "paste">(acc, "referenceOrigin", initial && !initial.postId ? "paste" : "own");
+  const [referenceText, setReferenceText] = useCreateSessionState(acc, "referenceText", initial && !initial.postId ? (initial.reference ?? initial.text) : "");
   const [generationContext, setGenerationContext] = useCreateSessionState<AiGenerationContext | undefined>(acc, "generationContext", undefined);
   const [sourceIds, setSourceIds] = useCreateSessionState<string[]>(acc, "sourceIds", []);
   const [instruction, setInstruction] = useCreateSessionState(acc, "instruction", "");
