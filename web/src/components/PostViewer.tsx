@@ -26,6 +26,7 @@ export default function PostViewer({
   headerActions,
   showCount = false,
   escapeDisabled = false,
+  thread,
 }: {
   open: boolean;
   onClose: () => void;
@@ -46,6 +47,8 @@ export default function PostViewer({
   showCount?: boolean;
   /** 上にシートが重なっている間は Esc をシートに譲る */
   escapeDisabled?: boolean;
+  /** 渡すと、読むだけのツリーの代わりにこれを出す（キューの下書き・予約をその場で書き換える） */
+  thread?: ReactNode;
 }) {
   // 本文だけをコピーする（アカウント名・番号・表示回数は入れない）。マウスの範囲選択でも同じ（CSS の user-select）
   const [copied, setCopied] = useState(false);
@@ -78,7 +81,7 @@ export default function PostViewer({
     >
       <article className="viewer-page">
         {meta && <div className="viewer-meta">{meta}</div>}
-        <ol className="viewer-thread">
+        {thread ?? <ol className="viewer-thread">
           {segments.map((s, i) => (
             <li key={i} className="viewer-post">
               <div className="viewer-rail" aria-hidden="true">
@@ -113,7 +116,7 @@ export default function PostViewer({
               </div>
             </li>
           ))}
-        </ol>
+        </ol>}
 
         {stats && stats.length > 0 && (
           <dl className="viewer-stats">

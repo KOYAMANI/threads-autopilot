@@ -708,3 +708,18 @@ body:has(.wizard-footer) .toast-wrap { bottom:calc(var(--tabs-h) + env(safe-area
   .note-doc-actions { flex-direction:row; justify-content:center; }
   .note-doc-actions .btn { width:auto; min-width:10rem; }
 }
+
+/* 下書き・予約のその場編集（components/ThreadEditor.tsx）。読むときのツリーと同じ字面で、押した欄だけ枠が付く */
+.thread-edit .viewer-head { align-items:center; }
+.thread-edit-remove { margin-left:auto; font-size:.8125rem; color:var(--ink3); }
+.thread-edit-text { display:block; width:calc(100% + 1rem); box-sizing:border-box; margin:0 -.5rem; padding:.35rem .5rem; border:1px solid transparent; border-radius:10px; background:transparent; color:var(--ink); font:inherit; font-size:1.0625rem; line-height:1.8; resize:none; overflow:hidden; transition:border-color 120ms linear, background-color 120ms linear; }
+.thread-edit-text:hover { background:var(--paper2); }
+.thread-edit-text:focus { outline:none; border-color:var(--accent); background:var(--paper); }
+.thread-edit-text::placeholder { color:var(--ink3); }
+.thread-edit-foot { margin-top:.35rem; }
+.thread-edit-foot .counter { font-size:.75rem; }
+.thread-edit .field-media { margin-top:.35rem; }
+.thread-edit-add { display:grid; grid-template-columns:36px minmax(0,1fr); column-gap:.85rem; align-items:center; margin-top:-.75rem; }
+.thread-edit-add-dot { justify-self:center; width:24px; height:24px; border-radius:50%; background:var(--line); }
+.thread-edit-add .btn-quiet { justify-self:start; }
+@media (prefers-reduced-motion: reduce) { .thread-edit-text { transition:none; } }

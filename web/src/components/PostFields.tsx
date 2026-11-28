@@ -9,6 +9,7 @@ import { useMemo, useRef, useState } from "react";
 import { MAX_BODY_LENGTH, MAX_MEDIA_PER_POST, alignSegments, bodyLength, validatePost, type MediaItem } from "@tap/shared";
 import MediaStrip, { useMediaUploads } from "./MediaStrip";
 import { ImageIcon } from "./Icons";
+import GrowingText from "./GrowingText";
 import { ACCEPT_IMAGES } from "../api/media";
 
 /** ツリーは本文＋コメント3本まで（SPEC §1「本文＋コメント①②③」）。 */
@@ -69,8 +70,8 @@ export function Counter({ text }: { text: string }) {
   );
 }
 
-/** 入力欄の下に置く「画像を足す」とサムネイル（キューの編集シート用。作る画面は Composer が持つ）。 */
-function FieldMedia({
+/** 入力欄の下に置く「画像を足す」とサムネイル（キューのその場編集用。作る画面は Composer が持つ）。 */
+export function FieldMedia({
   accountId,
   draft,
   index,
@@ -120,20 +121,19 @@ export default function PostFields({
   onChange,
   autoFocus = false,
   idPrefix = "post",
-  compact = false,
   accountId,
 }: {
   draft: PostDraft;
   onChange: (next: PostDraft) => void;
   autoFocus?: boolean;
   idPrefix?: string;
-  compact?: boolean;
   /** 渡すと、各欄に画像を付けられる */
   accountId?: string | null;
 }) {
   const [extraComments, setExtraComments] = useState(0);
-  const lastFilled = draft.comments.reduce((last, text, i) => text.trim() ? i + 1 : last, 0);
-  const visibleComments = compact ? Math.max(lastFilled, extraComments) : MAX_COMMENTS;
+  // 空のコメント欄は最初から並べない。書いてある（画像だけでも）ところまでと、「＋ コメントを追加」で足した分だけ出す
+  const lastFilled = draft.comments.reduce((last, text, i) => (text.trim() || hasMedia(draft, i + 1) ? i + 1 : last), 0);
+  const visibleComments = Math.min(MAX_COMMENTS, Math.max(lastFilled, extraComments));
   const issue = useMemo(() => draftIssue(draft), [draft]);
   const comments = draft.comments.length >= MAX_COMMENTS
     ? draft.comments.slice(0, MAX_COMMENTS)
@@ -152,14 +152,16 @@ export default function PostFields({
           本文
           <Counter text={draft.body} />
         </span>
-        <textarea
+        {/* 押した欄だけ、書いた量に合わせて大きくする（欄の中で上下に動かさなくても全文が読める） */}
+        <GrowingText
+          growOnFocus
           id={`${idPrefix}-body`}
-          className="input"
+          className="input post-field-text"
           rows={6}
           autoFocus={autoFocus}
           value={draft.body}
           placeholder="ここに本文を書く"
-          onChange={(e) => onChange({ ...draft, body: e.target.value })}
+          onChange={(v) => onChange({ ...draft, body: v })}
         />
       </label>
       {accountId && <FieldMedia accountId={accountId} draft={draft} index={0} label="本文" onChange={onChange} />}
@@ -168,23 +170,25 @@ export default function PostFields({
         <div key={i}>
           <label className="field" htmlFor={`${idPrefix}-c${i}`}>
             <span className="field-head">
-              {compact ? `続きの投稿 ${i + 1}` : `コメント${"①②③"[i]}`}
+              {`コメント${"①②③"[i]}`}
               <Counter text={c} />
             </span>
-            <textarea
+            <GrowingText
+              growOnFocus
+              autoFocus={extraComments > 0 && i === visibleComments - 1 && i >= lastFilled}
               id={`${idPrefix}-c${i}`}
-              className="input"
-              rows={3}
+              className="input post-field-text is-short"
+              rows={2}
               value={c}
               placeholder={i === 0 ? "リンクはここに置くのが既定です。" : "空のままなら投稿しません。"}
-              onChange={(e) => setComment(i, e.target.value)}
+              onChange={(v) => setComment(i, v)}
             />
           </label>
           {accountId && <FieldMedia accountId={accountId} draft={draft} index={i + 1} label={`コメント${i + 1}`} onChange={onChange} />}
         </div>
       ))}
 
-      {compact && visibleComments < MAX_COMMENTS && <button type="button" className="btn-quiet section" onClick={() => setExtraComments(visibleComments + 1)}>＋ 続きの投稿を追加</button>}
+      {visibleComments < MAX_COMMENTS && <button type="button" className="btn-quiet section" onClick={() => setExtraComments(visibleComments + 1)}>＋ コメントを追加</button>}
 
       {issue && (draft.body.trim() !== "" || hasMedia(draft)) && (
         <p className="msg msg-bad" role="status">

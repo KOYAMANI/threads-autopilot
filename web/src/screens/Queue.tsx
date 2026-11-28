@@ -4,7 +4,7 @@
  * タブ「予約 / 下書き / 投稿済 / 失敗」でリストを切り替える。予約タブには7日分の週表示を
  * 出し、日をタップするとその日だけに絞る。
  *
- * 操作（design-v0.2 §3-5）: 編集 / 複製 / 削除 / 今すぐ投稿 / 日時変更。
+ * 操作（design-v0.2 §3-5）: その場で書き換えて保存（全画面ビュー） / 複製 / 削除 / 今すぐ投稿 / 日時変更。
  * 投稿済からは リライト（作る画面へ）/ リポスト / 全文と数字を見る（全画面ビュー）。
  * 失敗は日本語の理由（`error`）と Threads の返答そのまま（`error_raw`）を出す。
  * `approve_deadline` の残り時間は client 側で数える（SPEC §12.3）。
@@ -27,7 +27,8 @@ import {
 import { useRepost } from "../api/accounts";
 import { ApiError } from "../api/client";
 import { useShell } from "../components/Shell";
-import PostFields, { draftIssue, draftPayload, type PostDraft } from "../components/PostFields";
+import { draftIssue, draftPayload, type PostDraft } from "../components/PostFields";
+import ThreadEditor from "../components/ThreadEditor";
 import ScheduleSheet, { type SchedulePick } from "../components/ScheduleSheet";
 import Sheet from "../components/Sheet";
 import PostingScheduleEditor from "../components/PostingScheduleEditor";
@@ -90,14 +91,21 @@ const STATUS_LABEL: Record<string, string> = {
   cancelled: "取消",
 };
 
+/** その場編集の初めの形。コメントは書いてある分だけ（空欄は並べない） */
 function draftOf(item: QueueItem): PostDraft {
-  const comments = [...item.comments, "", "", ""].slice(0, 3);
-  return { body: item.body, comments, media: item.media };
+  return { body: item.body, comments: [...item.comments], media: item.media };
+}
+
+/** 保存済みの中身と同じか（「保存する」を出すかどうか） */
+function sameAsSaved(draft: PostDraft, item: QueueItem): boolean {
+  const a = draftPayload(draft);
+  const b = draftPayload(draftOf(item));
+  return JSON.stringify(a) === JSON.stringify(b);
 }
 
 /* ── 画面 ──────────────────────────────────────────── */
 
-type SheetKind = "actions" | "edit" | "schedule" | null;
+type SheetKind = "actions" | "schedule" | null;
 
 export default function Queue() {
   const { account } = useShell();
@@ -116,7 +124,6 @@ export default function Queue() {
   const [openId, setOpenId] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [sheet, setSheet] = useState<SheetKind>(null);
-  const [editDraft, setEditDraft] = useState<PostDraft>({ body: "", comments: ["", "", ""] });
 
   const { data: items, isPending, isError, error } = useQueue(accountId, tab);
   const daily = useQueueSlots(tab === "scheduled" ? accountId : null, day);
@@ -175,7 +182,6 @@ export default function Queue() {
 
   function openSheet(item: QueueItem, kind: SheetKind) {
     setSelectedId(item.id);
-    if (kind === "edit") setEditDraft(draftOf(item));
     setSheet(kind);
   }
 
@@ -191,23 +197,21 @@ export default function Queue() {
     navigate("/app/create", { state: { preset } });
   }
 
-  function saveEdit() {
-    if (!selected) return;
-    const issue = draftIssue(editDraft);
+  /** その場編集の「保存する」。通れば true */
+  async function saveEdit(item: QueueItem, draft: PostDraft): Promise<boolean> {
+    const issue = draftIssue(draft);
     if (issue) {
       toast.show(issue, "bad");
-      return;
+      return false;
     }
-    patch.mutate(
-      { id: selected.id, patch: draftPayload(editDraft) },
-      {
-        onSuccess: () => {
-          setSheet(null);
-          toast.show("保存しました", "ok");
-        },
-        onError: (e) => fail(e, "保存できませんでした"),
-      },
-    );
+    try {
+      await patch.mutateAsync({ id: item.id, patch: draftPayload(draft) });
+      toast.show("保存しました", "ok");
+      return true;
+    } catch (e) {
+      fail(e, "保存できませんでした");
+      return false;
+    }
   }
 
   function reschedule(pick: SchedulePick) {
@@ -355,6 +359,7 @@ export default function Queue() {
       {/* ── 全画面ビュー ─────────────────────────────── */}
       {account && shownView && (
         <QueueViewer
+          key={shownView.id}
           open={viewing !== null}
           item={shownView}
           account={account}
@@ -364,6 +369,8 @@ export default function Queue() {
           onClose={() => setOpenId(null)}
           onSheet={(kind) => openSheet(shownView, kind)}
           onRewrite={() => toCreate(shownView)}
+          onSave={(draft) => saveEdit(shownView, draft)}
+          saving={patch.isPending}
         />
       )}
 
@@ -379,11 +386,6 @@ export default function Queue() {
               {selected.body.slice(0, 60) || "（本文なし）"}
             </p>
             <div className="menu-list">
-              {selected.status !== "done" && selected.status !== "publishing" && (
-                <button type="button" className="menu-item" onClick={() => openSheet(selected, "edit")}>
-                  編集
-                </button>
-              )}
               {/* 承認は2形ある（SPEC §7.4）: pending_approval → scheduled と、
                   取消可モード（scheduled ＋ approve_deadline）の締切を消す方 */}
               {(selected.status === "pending_approval" ||
@@ -539,20 +541,6 @@ export default function Queue() {
         )}
       </Sheet>
 
-      {/* ── 編集シート ───────────────────────────────── */}
-      <Sheet open={sheet === "edit" && selected !== null} onClose={() => setSheet(null)} title="編集">
-        <PostFields draft={editDraft} onChange={setEditDraft} idPrefix="queue-edit" accountId={accountId} />
-        <button aria-busy={patch.isPending}
-          type="button"
-          className="btn"
-          style={{ marginTop: "calc(var(--sp) * 2)" }}
-          disabled={patch.isPending}
-          onClick={saveEdit}
-        >
-          {patch.isPending ? "保存しています…" : "保存する"}
-        </button>
-      </Sheet>
-
       {/* ── 日時変更シート ───────────────────────────── */}
       <ScheduleSheet
         open={sheet === "schedule" && selected !== null}
@@ -680,6 +668,8 @@ function QueueViewer({
   onClose,
   onSheet,
   onRewrite,
+  onSave,
+  saving,
 }: {
   open: boolean;
   item: QueueItem;
@@ -690,23 +680,47 @@ function QueueViewer({
   onClose: () => void;
   onSheet: (kind: SheetKind) => void;
   onRewrite: () => void;
+  onSave: (draft: PostDraft) => Promise<boolean>;
+  saving: boolean;
 }) {
   const m = item.metrics;
   const when = item.scheduledAt ?? item.createdAt;
   const editable = item.status !== "done" && item.status !== "publishing";
+  // 下書き・予約はこの画面でそのまま書き換える。反映は「保存する」を押したときだけ（DECISIONS 2026-11-28）
+  const [draft, setDraft] = useState<PostDraft>(() => draftOf(item));
+  const [focusComment, setFocusComment] = useState<number | null>(null);
+  const [confirmLeave, setConfirmLeave] = useState(false);
+  const dirty = editable && !sameAsSaved(draft, item);
+
+  function change(next: PostDraft) {
+    setFocusComment(next.comments.length > draft.comments.length ? next.comments.length : null);
+    setDraft(next);
+  }
+  function close() {
+    if (dirty) setConfirmLeave(true);
+    else onClose();
+  }
+  async function save(thenClose = false) {
+    if (await onSave(draft)) {
+      setConfirmLeave(false);
+      if (thenClose) onClose();
+    }
+  }
 
   return (
+    <>
     <PostViewer
       open={open}
-      onClose={onClose}
+      onClose={close}
       account={account}
       title={
         item.status === "done"
           ? `${mdhm(m?.postedAt ?? when, tz)} の投稿`
           : `${mdhm(when, tz)} の${STATUS_LABEL[item.status] ?? "投稿"}`
       }
-      escapeDisabled={escapeDisabled}
+      escapeDisabled={escapeDisabled || confirmLeave}
       showCount={editable}
+      thread={editable ? <ThreadEditor account={account} draft={draft} onChange={change} focusComment={focusComment} /> : undefined}
       meta={
         <>
           <span className={`tag tag-${item.status}`}>{STATUS_LABEL[item.status] ?? item.status}</span>
@@ -744,15 +758,19 @@ function QueueViewer({
       }
       actions={
         <>
-          {editable ? (
+          {editable && dirty ? (
             <>
-              <button type="button" className="btn btn-sub" onClick={() => onSheet("edit")}>
-                編集
+              <button type="button" className="btn btn-sub" disabled={saving} onClick={() => setDraft(draftOf(item))}>
+                元に戻す
               </button>
-              <button type="button" className="btn" disabled={!canPublish} onClick={() => onSheet("schedule")}>
-                {item.scheduledAt ? "日時を変える" : "日時を決める"}
+              <button type="button" className="btn" aria-busy={saving} disabled={saving} onClick={() => void save()}>
+                {saving ? "保存しています…" : "保存する"}
               </button>
             </>
+          ) : editable ? (
+            <button type="button" className="btn" disabled={!canPublish} onClick={() => onSheet("schedule")}>
+              {item.scheduledAt ? "日時を変える" : "日時を決める"}
+            </button>
           ) : item.status === "done" ? (
             <>
               {m?.permalink && (
@@ -786,5 +804,17 @@ function QueueViewer({
         </div>
       )}
     </PostViewer>
+    <Sheet open={confirmLeave} onClose={() => setConfirmLeave(false)} title="保存していない変更があります">
+      <p className="muted sheet-text">書き換えた内容は、まだ保存されていません。</p>
+      <div className="sheet-row">
+        <button type="button" className="btn btn-sub" disabled={saving} onClick={() => { setConfirmLeave(false); setDraft(draftOf(item)); onClose(); }}>
+          保存せずに閉じる
+        </button>
+        <button type="button" className="btn" aria-busy={saving} disabled={saving} onClick={() => void save(true)}>
+          {saving ? "保存しています…" : "保存して閉じる"}
+        </button>
+      </div>
+    </Sheet>
+    </>
   );
 }

@@ -204,6 +204,19 @@ textarea.input {
   resize: vertical;
 }
 
+/* 投稿の本文・コメント（PostFields）。押した欄だけ書いた量まで伸びるので、手で広げる角は出さない。
+   押していない欄は元の高さで、長ければ中で動かせる */
+textarea.input.post-field-text {
+  resize: none;
+  line-height: 1.7;
+}
+textarea.input.post-field-text[data-growing] {
+  overflow-y: hidden;
+}
+textarea.input.post-field-text.is-short {
+  min-height: 3.5rem;
+}
+
 /* 押した瞬間に返す（apple-design §1「Respond on pointer-down」）。
    一方向のフィードバックなので CSS transition でよい */
 .btn {
