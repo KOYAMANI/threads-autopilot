@@ -983,6 +983,16 @@ a.menu-item {
   font-weight: 400;
 }
 
+/* 月曜始まりに固定したので、今日がどこかを印で示す */
+.week-day.is-today:not([aria-pressed="true"]) {
+  border-color: var(--ink);
+}
+
+.week-day.is-today:not([aria-pressed="true"]) > .w {
+  color: var(--ink);
+  font-weight: 700;
+}
+
 .week-day[aria-pressed="true"] {
   background: var(--ink);
   border-color: var(--ink);

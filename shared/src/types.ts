@@ -21,6 +21,8 @@ export type ErrorCode =
   | "RATE_LIMITED"
   | "EMAIL_TAKEN"
   | "LICENSE_INVALID"
+  | "INVITE_REQUIRED"
+  | "INVITE_INVALID"
   | "LICENSE_REVOKED"
   | "LOGIN_FAILED"
   | "RESET_INVALID"
@@ -37,7 +39,7 @@ export type ErrorCode =
 /* ── 認証（SPEC §5.1 / §7） ──────────────────────────── */
 
 /** `license_key` は管理者発行のキーを使う場合だけ（画面からは送らない。無ければサーバーが発行）。 */
-export type RegisterRequest = { email: string; password: string; license_key?: string };
+export type RegisterRequest = { email: string; password: string; invite_code: string; license_key?: string };
 export type LoginRequest = { email: string; password: string };
 export type ForgotRequest = { email: string };
 export type ResetRequest = { token: string; password: string };

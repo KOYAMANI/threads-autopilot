@@ -53,7 +53,7 @@ describe("posting schedule APIs", () => {
     expect(c.body.data.item.id).toBe(d.body.data.item.id);
     expect(await countRows("queue", "account_id=?", f.accountId)).toBe(3);
   });
-  it("allows four manual posts on one day, then keeps cancelled slots skipped after deletion", async () => {
+  it("allows four manual posts on one day, and frees a slot again when its post is cancelled or deleted (DECISIONS 2026-12-09)", async () => {
     const f = await fixture(); await setTimes(f);
     const ids: string[] = [];
     for (let i = 0; i < 4; i++) {
@@ -61,13 +61,27 @@ describe("posting schedule APIs", () => {
       expect(localDateKey(Date.parse(result.body.data.item.scheduledAt), "Asia/Tokyo")).toBe("2026-09-08");
       ids.push(result.body.data.item.id);
     }
+    // 取り消しただけで枠が空く
     expect((await api("POST", `${f.base}/queue/${ids[0]}/cancel`, { cookie: f.cookie })).status).toBe(200);
+    let day = await api("GET", `${f.base}/queue/slots?date=2026-09-08`, { cookie: f.cookie });
+    expect(day.body.data.slots[0]).toMatchObject({ item: null, skipped: false });
+    // 削除しても空いたまま。次の予約はその枠に入る
     expect((await api("DELETE", `${f.base}/queue/${ids[0]}`, { cookie: f.cookie })).status).toBe(200);
-    const day = await api("GET", `${f.base}/queue/slots?date=2026-09-08`, { cookie: f.cookie });
-    expect(day.status).toBe(200); expect(day.body.data.slots[0].skipped).toBe(true);
-    expect(day.body.data.slots[0].item).toBeNull();
+    day = await api("GET", `${f.base}/queue/slots?date=2026-09-08`, { cookie: f.cookie });
+    expect(day.body.data.slots[0]).toMatchObject({ item: null, skipped: false });
     const more = await next(f);
-    expect(localDateKey(Date.parse(more.body.data.item.scheduledAt), "Asia/Tokyo")).toBe("2026-09-09");
+    expect(more.body.data.item.scheduledAt).toBe(day.body.data.slots[0].at);
+    // 下書きに戻しても空く
+    expect((await api("PATCH", `${f.base}/queue/${ids[1]}`, { cookie: f.cookie, body: { status: "draft" } })).status).toBe(200);
+    day = await api("GET", `${f.base}/queue/slots?date=2026-09-08`, { cookie: f.cookie });
+    expect(day.body.data.slots[1]).toMatchObject({ item: null, skipped: false });
+  });
+  it("keeps a cancelled autopilot slot skipped so autopilot does not refill it", async () => {
+    const f = await fixture(); await setTimes(f);
+    const id = await insertManaged(f.accountId, "2026-09-08T01:05:00.000Z");
+    expect((await api("POST", `${f.base}/queue/${id}/cancel`, { cookie: f.cookie })).status).toBe(200);
+    const day = await api("GET", `${f.base}/queue/slots?date=2026-09-08`, { cookie: f.cookie });
+    expect(day.body.data.slots[0].skipped).toBe(true);
   });
   it("does not move existing appointments after settings changes", async () => {
     const f = await fixture(); await setTimes(f);

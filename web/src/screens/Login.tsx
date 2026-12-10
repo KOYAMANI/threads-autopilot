@@ -10,13 +10,14 @@ import { useForgot, useLogin, useRegister, useReset } from "../api/auth";
 
 type Mode = "login" | "register" | "forgot";
 
-type Field = "email" | "password";
+type Field = "email" | "password" | "invite";
 
 /** API のエラーを、直すべき欄に結びつける。どの欄でもないものは null（フォームの下に出す）。 */
 function errorField(e: unknown): Field | null {
   if (!(e instanceof ApiError)) return null;
   if (e.code === "EMAIL_TAKEN") return "email";
   if (e.code === "WEAK_PASSWORD") return "password";
+  if (e.code === "INVITE_REQUIRED" || e.code === "INVITE_INVALID") return "invite";
   // LICENSE_REVOKED など欄に結びつかないものはフォームの下に出す
   return null;
 }
@@ -63,6 +64,8 @@ function AuthForm() {
   const [mode, setMode] = useState<Mode>(params.get("mode") === "register" ? "register" : "login");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  // 紹介コード（DECISIONS 2026-12-08）。リンクに ?invite= で付けて渡せる
+  const [invite, setInvite] = useState(params.get("invite") ?? "");
   const [error, setError] = useState<string | null>(null);
   const [field, setField] = useState<Field | null>(null);
   // ログインの失敗はメールとパスワードのどちらが違うか言えない（言わない）ので、両方に印をつける
@@ -97,7 +100,7 @@ function AuthForm() {
         return;
       }
       if (mode === "register") {
-        await register.mutateAsync({ email, password });
+        await register.mutateAsync({ email, password, invite_code: invite.trim() });
       } else {
         await login.mutateAsync({ email, password });
       }
@@ -116,7 +119,7 @@ function AuthForm() {
   const title = mode === "register" ? "はじめる" : mode === "forgot" ? "パスワードの再設定" : "ログイン";
   const lead =
     mode === "register"
-      ? "メールアドレスとパスワードで登録します"
+      ? "メールアドレス、パスワード、紹介コードで登録します"
       : mode === "forgot"
         ? "登録したメールアドレスに再設定リンクを送ります"
         : "おかえりなさい";
@@ -154,6 +157,25 @@ function AuthForm() {
               onChange={(e) => setPassword(e.target.value)}
             />
             {fieldError("password")}
+          </label>
+        )}
+
+        {mode === "register" && (
+          <label className="field">
+            <span>紹介コード</span>
+            <input
+              className="input"
+              type="text"
+              name="invite_code"
+              autoComplete="off"
+              autoCapitalize="characters"
+              spellCheck={false}
+              required
+              aria-invalid={field === "invite"}
+              value={invite}
+              onChange={(e) => setInvite(e.target.value)}
+            />
+            {fieldError("invite")}
           </label>
         )}
 

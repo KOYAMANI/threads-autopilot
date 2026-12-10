@@ -149,14 +149,19 @@ export default function Queue() {
   if (viewing) lastView.current = viewing;
   const shownView = viewing ?? lastView.current;
 
-  // 週表示の7日（今日から6日後まで）。予約タブでだけ出す
+  // 週表示の7日（今週の月曜から日曜まで。左はいつも月曜）。予約タブでだけ出す
+  const todayKey = dayKey(now, tz);
   const week = useMemo(() => {
-    const base = Date.now();
+    const today = Date.now();
+    const dow = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].indexOf(
+      new Intl.DateTimeFormat("en-US", { timeZone: tz, weekday: "short" }).format(new Date(today)),
+    );
+    const monday = today - Math.max(0, dow) * 86_400_000;
     return Array.from({ length: 7 }, (_, i) => {
-      const ms = base + i * 86_400_000;
+      const ms = monday + i * 86_400_000;
       return { key: dayKey(ms, tz), ms };
     });
-  }, [tz]);
+  }, [tz, todayKey]); // todayKey: 日付が変わったら週を作り直す
 
   const counts = useMemo(() => {
     const map = new Map<string, number>();
@@ -289,8 +294,9 @@ export default function Queue() {
               <button
                 key={d.key}
                 type="button"
-                className="week-day"
+                className={`week-day${d.key === todayKey ? " is-today" : ""}`}
                 aria-pressed={day === d.key}
+                aria-current={d.key === todayKey ? "date" : undefined}
                 onClick={() => setDay(d.key)}
               >
                 <span className="w">{weekdayLabel(d.ms, tz)}</span>

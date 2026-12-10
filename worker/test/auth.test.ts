@@ -11,7 +11,7 @@ describe("register → login → me（SPEC §13 M1 完了条件1）", () => {
     const email = uniqueEmail();
 
     const reg = await api("POST", "/api/auth/register", {
-      body: { email, password: "password1234", license_key: license.key },
+      body: { email, password: "password1234", license_key: license.key, invite_code: "YAMA-9V3CSF" },
     });
     expect(reg.status).toBe(201);
     expect(reg.body.ok).toBe(true);
@@ -33,7 +33,7 @@ describe("register → login → me（SPEC §13 M1 完了条件1）", () => {
 
   it("ライセンスキー無しで登録でき、サーバーが1本発行して結びつける（DECISIONS 2026-10-22）", async () => {
     const email = uniqueEmail();
-    const reg = await api("POST", "/api/auth/register", { body: { email, password: "password1234" } });
+    const reg = await api("POST", "/api/auth/register", { body: { email, password: "password1234", invite_code: "YAMA-9V3CSF" } });
     expect(reg.status).toBe(201);
     expect(reg.cookie).toMatch(/^sid=/);
     const db = testDb();
@@ -50,10 +50,30 @@ describe("register → login → me（SPEC §13 M1 完了条件1）", () => {
     expect(login.status).toBe(200);
   });
 
+  it("紹介コードが無い・違うと登録できない。合っていれば、その紹介コードを残す（DECISIONS 2026-12-08）", async () => {
+    const none = await api("POST", "/api/auth/register", { body: { email: uniqueEmail(), password: "password1234" } });
+    expect(none.status).toBe(400);
+    expect(none.body.error.code).toBe("INVITE_REQUIRED");
+    const wrong = await api("POST", "/api/auth/register", { body: { email: uniqueEmail(), password: "password1234", invite_code: "NOPE-000000" } });
+    expect(wrong.status).toBe(400);
+    expect(wrong.body.error.code).toBe("INVITE_INVALID");
+    // 小文字でも通る。コンサル生のコードを使った人はコンサル生
+    const ok = await api("POST", "/api/auth/register", { body: { email: uniqueEmail(), password: "password1234", invite_code: " consul-fc7xwn " } });
+    expect(ok.status).toBe(201);
+    const row = await testDb().first<{ invite_code_id: string }>("SELECT invite_code_id FROM users WHERE id=?", ok.body.data.user.id);
+    expect(row?.invite_code_id).toBe("invite-consul");
+  });
+
+  it("止めた紹介コードでは登録できない", async () => {
+    await testDb().run("INSERT INTO invite_codes (id, code, label, created_at, revoked_at) VALUES ('invite-old','OLD-AAAAAA','old','2026-01-01T00:00:00Z','2026-02-01T00:00:00Z')");
+    const res = await api("POST", "/api/auth/register", { body: { email: uniqueEmail(), password: "password1234", invite_code: "OLD-AAAAAA" } });
+    expect(res.body.error.code).toBe("INVITE_INVALID");
+  });
+
   it("キー無し登録でメールが重複したら、発行しかけたライセンスを残さない", async () => {
     const u = await registerUser();
     const before = await testDb().first<{ n: number }>("SELECT COUNT(*) n FROM licenses");
-    const res = await api("POST", "/api/auth/register", { body: { email: u.email, password: "password1234" } });
+    const res = await api("POST", "/api/auth/register", { body: { email: u.email, password: "password1234", invite_code: "YAMA-9V3CSF" } });
     expect(res.status).toBe(409);
     expect(res.body.error.code).toBe("EMAIL_TAKEN");
     expect(await testDb().first("SELECT COUNT(*) n FROM licenses")).toEqual(before);
@@ -76,7 +96,7 @@ describe("register → login → me（SPEC §13 M1 完了条件1）", () => {
   it("パスワードは8文字以上", async () => {
     const license = await issueLicense();
     const res = await api("POST", "/api/auth/register", {
-      body: { email: uniqueEmail(), password: "short", license_key: license.key },
+      body: { email: uniqueEmail(), password: "short", license_key: license.key, invite_code: "YAMA-9V3CSF" },
     });
     expect(res.status).toBe(400);
     expect(res.body.error.code).toBe("WEAK_PASSWORD");
@@ -86,7 +106,7 @@ describe("register → login → me（SPEC §13 M1 完了条件1）", () => {
     const u = await registerUser();
     const license = await issueLicense();
     const res = await api("POST", "/api/auth/register", {
-      body: { email: u.email, password: "password1234", license_key: license.key },
+      body: { email: u.email, password: "password1234", license_key: license.key, invite_code: "YAMA-9V3CSF" },
     });
     expect(res.status).toBe(409);
     expect(res.body.error.code).toBe("EMAIL_TAKEN");
@@ -138,12 +158,12 @@ describe("ライセンス（SPEC §13 M1 完了条件3 / §5.4）", () => {
   it("使い回しは LICENSE_INVALID", async () => {
     const license = await issueLicense();
     const first = await api("POST", "/api/auth/register", {
-      body: { email: uniqueEmail(), password: "password1234", license_key: license.key },
+      body: { email: uniqueEmail(), password: "password1234", license_key: license.key, invite_code: "YAMA-9V3CSF" },
     });
     expect(first.status).toBe(201);
 
     const second = await api("POST", "/api/auth/register", {
-      body: { email: uniqueEmail(), password: "password1234", license_key: license.key },
+      body: { email: uniqueEmail(), password: "password1234", license_key: license.key, invite_code: "YAMA-9V3CSF" },
     });
     expect(second.status).toBe(400);
     expect(second.body.error.code).toBe("LICENSE_INVALID");
@@ -151,7 +171,7 @@ describe("ライセンス（SPEC §13 M1 完了条件3 / §5.4）", () => {
 
   it("存在しないキーも LICENSE_INVALID", async () => {
     const res = await api("POST", "/api/auth/register", {
-      body: { email: uniqueEmail(), password: "password1234", license_key: "TAP-ZZZZ-ZZZZ-ZZZZ" },
+      body: { email: uniqueEmail(), password: "password1234", license_key: "TAP-ZZZZ-ZZZZ-ZZZZ", invite_code: "YAMA-9V3CSF" },
     });
     expect(res.status).toBe(400);
     expect(res.body.error.code).toBe("LICENSE_INVALID");
@@ -180,7 +200,7 @@ describe("ライセンス（SPEC §13 M1 完了条件3 / §5.4）", () => {
     const db = testDb();
     await db.run("UPDATE licenses SET status='revoked' WHERE id=?", license.id);
     const res = await api("POST", "/api/auth/register", {
-      body: { email: uniqueEmail(), password: "password1234", license_key: license.key },
+      body: { email: uniqueEmail(), password: "password1234", license_key: license.key, invite_code: "YAMA-9V3CSF" },
     });
     expect(res.body.error.code).toBe("LICENSE_INVALID");
   });

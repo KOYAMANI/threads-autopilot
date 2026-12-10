@@ -59,6 +59,8 @@ const registerSchema = z.object({
   email: emailSchema,
   password: passwordSchema,
   license_key: z.string().trim().min(1).max(64).optional(),
+  // 紹介コード（DECISIONS 2026-12-08）。無いと登録できない
+  invite_code: z.string().trim().max(64).optional(),
 });
 const loginSchema = z.object({ email: emailSchema, password: z.string().min(1).max(200) });
 const forgotSchema = z.object({ email: emailSchema });
@@ -183,6 +185,24 @@ export function authRoutes() {
     const now = new Date();
     const nowIso = now.toISOString();
 
+    // 紹介コード。総当たりで探されないよう、外れは IP ごとに数えて止める
+    const inviteText = parsed.data.invite_code?.toUpperCase() ?? "";
+    if (inviteText === "") {
+      return fail("INVITE_REQUIRED", "紹介コードを入力してください", 400);
+    }
+    const inviteRateKey = `invite:${c.req.header("CF-Connecting-IP") ?? "local"}`;
+    if (!(await rateAllow(db, inviteRateKey, RATE_LIMITS.login.limit, RATE_LIMITS.login.windowMin, now))) {
+      return fail("RATE_LIMITED", "試行が多すぎます。10分ほど待ってからもう一度お試しください", 429);
+    }
+    const invite = await db.first<{ id: string }>(
+      "SELECT id FROM invite_codes WHERE code=? AND revoked_at IS NULL",
+      inviteText,
+    );
+    if (!invite) {
+      await rateRecord(db, inviteRateKey, now);
+      return fail("INVITE_INVALID", "紹介コードが違います", 400);
+    }
+
     let license: LicenseRow | null = null;
     if (suppliedKey) {
       license = await db.first<LicenseRow>(
@@ -218,7 +238,7 @@ export function authRoutes() {
 
     try {
       await db.run(
-        "INSERT INTO users (id, email, pass_hash, pass_salt, license_id, created_at, last_login_at) VALUES (?,?,?,?,?,?,?)",
+        "INSERT INTO users (id, email, pass_hash, pass_salt, license_id, created_at, last_login_at, invite_code_id) VALUES (?,?,?,?,?,?,?,?)",
         userId,
         email,
         hash,
@@ -226,6 +246,7 @@ export function authRoutes() {
         license.id,
         nowIso,
         nowIso,
+        invite.id,
       );
     } catch (e) {
       // 上の SELECT と INSERT の間に同じメールで登録が入った場合（users.email の UNIQUE）

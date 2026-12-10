@@ -16,7 +16,7 @@ describe("管理API（SPEC §5.4）", () => {
     for (const k of res.body.data.keys) expect(isLicenseKeyShape(k.key)).toBe(true);
 
     const reg = await api("POST", "/api/auth/register", {
-      body: { email: uniqueEmail(), password: "password1234", license_key: res.body.data.keys[0].key },
+      body: { email: uniqueEmail(), password: "password1234", license_key: res.body.data.keys[0].key, invite_code: "YAMA-9V3CSF" },
     });
     expect(reg.status).toBe(201);
   });
@@ -25,7 +25,7 @@ describe("管理API（SPEC §5.4）", () => {
     const res = await api("POST", "/api/admin/licenses", { body: { count: 1 }, headers: admin });
     const key = res.body.data.keys[0].key as string;
     const reg = await api("POST", "/api/auth/register", {
-      body: { email: uniqueEmail(), password: "password1234", license_key: key.toLowerCase() },
+      body: { email: uniqueEmail(), password: "password1234", license_key: key.toLowerCase(), invite_code: "YAMA-9V3CSF" },
     });
     expect(reg.status).toBe(201);
   });
@@ -57,7 +57,7 @@ describe("管理API（SPEC §5.4）", () => {
     const keys = (res.body.data.keys as Array<{ key: string }>).map((k) => k.key);
     expect(new Set(keys).size).toBe(200);
     const reg = await api("POST", "/api/auth/register", {
-      body: { email: uniqueEmail(), password: "password1234", license_key: keys[199] },
+      body: { email: uniqueEmail(), password: "password1234", license_key: keys[199], invite_code: "YAMA-9V3CSF" },
     });
     expect(reg.status).toBe(201);
   });
@@ -82,7 +82,7 @@ describe("管理API（SPEC §5.4）", () => {
     expect(res.body.data.status).toBe("revoked");
 
     expect((await api("GET", "/api/auth/me", { cookie: u.cookie })).status).toBe(401);
-    const login = await api("POST", "/api/auth/login", { body: { email: u.email, password: "password1234" } });
+    const login = await api("POST", "/api/auth/login", { body: { email: u.email, password: "password1234", invite_code: "YAMA-9V3CSF" } });
     expect(login.body.error.code).toBe("LICENSE_REVOKED");
 
     const db = testDb();

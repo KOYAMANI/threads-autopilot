@@ -77,7 +77,7 @@ export async function registerUser(
   const license = await issueLicense();
   const email = uniqueEmail();
   const res = await api("POST", "/api/auth/register", {
-    body: { email, password, license_key: license.key },
+    body: { email, password, license_key: license.key, invite_code: "YAMA-9V3CSF" },
   });
   if (res.status !== 201) throw new Error(`register failed: ${JSON.stringify(res.body)}`);
   return {

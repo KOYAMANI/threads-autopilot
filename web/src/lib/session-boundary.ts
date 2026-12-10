@@ -25,6 +25,7 @@ export function clearPrivateState() {
   try {
     localStorage.removeItem("aiKey");
     localStorage.removeItem("activeAccountId");
+    sessionStorage.removeItem("activeAccountId");
   } catch {
     /* unavailable */
   }

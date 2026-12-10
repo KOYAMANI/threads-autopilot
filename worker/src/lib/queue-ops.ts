@@ -165,6 +165,26 @@ export async function createQueueItem(
   return { ok: true, value: { row: (await loadQueueRow(db, account.id, id))!, existing: false } };
 }
 
+/* ── 枠を空ける（DECISIONS 2026-12-09） ─────────────── */
+
+/**
+ * 予約が枠から外れたら（取り消し・下書きに戻す・別の時刻へ移す・今すぐ投稿・削除）、その枠の予約を外す。
+ * 外さないと、その枠が「取り消した枠」のまま使えなくなる。
+ * オートパイロットの予約だけは残す（取り消した枠を自動で埋め直さないため）。
+ */
+const STALE_RESERVATION = `source<>'autopilot' AND (queue_id IS NULL OR NOT EXISTS (
+  SELECT 1 FROM queue q WHERE q.id=posting_slot_reservations.queue_id
+    AND q.status IN ('scheduled','pending_approval','publishing','done')
+    AND q.scheduled_at=posting_slot_reservations.scheduled_at))`;
+
+export async function releaseStaleSlots(db: Db, accountId: string, queueId: string | null): Promise<void> {
+  if (queueId === null) {
+    await db.run(`DELETE FROM posting_slot_reservations WHERE account_id=? AND queue_id IS NULL AND ${STALE_RESERVATION}`, accountId);
+  } else {
+    await db.run(`DELETE FROM posting_slot_reservations WHERE account_id=? AND queue_id=? AND ${STALE_RESERVATION}`, accountId, queueId);
+  }
+}
+
 /* ── 編集・日時変更（PATCH /accounts/:id/queue/:qid） ── */
 
 export async function updateQueueItem(
@@ -253,6 +273,7 @@ export async function updateQueueItem(
     }
   }
 
+  await releaseStaleSlots(db, account.id, row.id);
   if (status === "scheduled" && scheduledAt) {
     await schedulePublish(ctx, account.id, scheduledAt);
   }
@@ -280,6 +301,7 @@ export async function cancelQueueItem(
     nowIso, row.id, account.id, row.status, row.updated_at,
   );
   if (cancelled.changes === 0) return err("CONFLICT", "投稿処理または別の操作が始まったため、取り消せませんでした", 409);
+  await releaseStaleSlots(db, account.id, row.id);
   await db.run(
     "INSERT INTO ap_log (id, account_id, at, kind, message, ref_id) VALUES (?,?,?,?,?,?)",
     crypto.randomUUID(),
@@ -317,6 +339,7 @@ export async function publishQueueItemNow(
     nowIso, nowIso, nowIso, row.id, account.id, row.status, row.updated_at,
   );
   if (scheduled.changes === 0) return err("CONFLICT", "別の操作で状態が変わりました。最新の状態を確認してください", 409);
+  await releaseStaleSlots(db, account.id, row.id);
   await schedulePublish(ctx, account.id, nowIso);
   return { ok: true, value: (await loadQueueRow(db, account.id, row.id))! };
 }
@@ -338,5 +361,7 @@ export async function deleteQueueItem(
     if (row) return err("CONFLICT", "投稿中・一部でも公開済みのものは消せません", 409);
     return NOT_FOUND();
   }
+  // 消した行の予約は queue_id が NULL になって残る（FK の ON DELETE SET NULL）。それを外す
+  await releaseStaleSlots(db, account.id, null);
   return { ok: true, value: { deleted: true } };
 }
