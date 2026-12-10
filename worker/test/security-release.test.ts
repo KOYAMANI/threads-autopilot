@@ -10,6 +10,7 @@ import {
   makeJobContext,
   runJobs,
   dispatchJobs,
+  DISPATCH_LEASE_MIN,
 } from "../src/lib/jobs";
 
 beforeEach(async () => {
@@ -105,6 +106,31 @@ it("queue dispatch leases prevent repeated dispatch and respect D1 binding limit
   expect(messages[10]).toHaveLength(25);
   await dispatchJobs(makeJobContext(ctx.env));
   expect(messages).toHaveLength(11);
+});
+it("publish jobs skip the shared queue and run from the minutely cron (DECISIONS 2026-12-10)", async () => {
+  const ctx = makeJobContext(env);
+  const publishId = (await enqueueJob(makeJobContext(env, { now: ctx.now }), "publish", { force: true }))!;
+  const cleanupId = (await enqueueJob(makeJobContext(env, { now: ctx.now }), "cleanup", { force: true }))!;
+  const sent: string[] = [];
+  ctx.env = {
+    ...env,
+    JOB_QUEUE: {
+      sendBatch: async (items: { body: { jobId: string } }[]) => {
+        sent.push(...items.map((m) => m.body.jobId));
+      },
+    } as unknown as Queue<{ jobId: string }>,
+  };
+  await dispatchJobs(ctx);
+  // 分析などは Queue へ、投稿は送らない（毎分の cron がその場で出す）
+  expect(sent).toEqual([cleanupId]);
+  const leased = await testDb().first<{ dispatched_until: string }>("SELECT dispatched_until FROM jobs WHERE id=?", cleanupId);
+  expect(leased?.dispatched_until).toBe(new Date(ctx.now.getTime() + DISPATCH_LEASE_MIN * 60_000).toISOString());
+
+  // その場で出す側は publish だけを拾う
+  const ran: string[] = [];
+  const handler = async (_c: unknown, job: { id: string }) => { ran.push(job.id); };
+  await runJobs(makeJobContext(env), { publish: handler, cleanup: handler }, undefined, ["publish"]);
+  expect(ran).toEqual([publishId]);
 });
 it("logout removes only the current device push registration; AI deletion clears server key", async () => {
   const a = await registerUser(),

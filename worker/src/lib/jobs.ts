@@ -266,20 +266,37 @@ export async function enqueuePendingPublishes(ctx: JobContext): Promise<void> {
     ORDER BY a.id LIMIT 1000`, now,now,now,now,now);
 }
 
-/** DB is the durable outbox. A failed send becomes eligible again after its short dispatch lease. */
+/**
+ * 予約投稿は Queue に載せず、毎分の cron がその場で出す（`runDuePublishes`。DECISIONS 2026-12-10）。
+ * Queue は1本ずつしか処理しないので、毎晩の分析の取り直し（約800本）の後ろに並ぶと朝の投稿が1時間遅れた。
+ * プランに関係なく全員この方式。
+ */
+/** 毎分の cron で、時刻の来た publish ジョブだけを実行する。Queue 側と同時に走っても `runJobs` の取り合い防止で1回になる */
+export async function runDuePublishes(env: Env, now = new Date()): Promise<RunJobsResult> {
+  return runJobs(createJobContext(env, now), HANDLERS, undefined, ["publish"]);
+}
+
+/**
+ * Queue に送ったジョブを、この時間は送り直さない。Queue が混んでいると届くまで数時間かかる。
+ * 5分だと届く前に何度も送り直して、同じジョブで Queue をさらに詰まらせていた（2026-12-10）
+ */
+export const DISPATCH_LEASE_MIN = 30;
+
+/** DB is the durable outbox. A failed send becomes eligible again after its dispatch lease. */
 export async function dispatchJobs(ctx: JobContext): Promise<void> {
   if (!ctx.env.JOB_QUEUE) return;
   const now = ctx.now.toISOString();
+
   await ctx.sys.run("UPDATE jobs SET status='pending' WHERE status='running' AND updated_at<?", new Date(ctx.now.getTime()-STALE_RUNNING_MIN*60_000).toISOString());
   // 10 batches of 98: below both D1's 100 bindings and Queues' 100 messages/batch.
   // One small batch per minute would cap throughput below the work created for 1,000 users.
   const batchSize = ctx.env.WORKERS_PLAN === "free" ? 2 : 98;
   for (let page = 0; page < (ctx.env.WORKERS_PLAN === "free" ? 1 : 10); page++) {
     ctx.budget.timeMs.check();
-    const ids = await ctx.sys.all<{id:string}>(`SELECT id FROM jobs WHERE status='pending' AND next_run_at<=?
+    const ids = await ctx.sys.all<{id:string}>(`SELECT id FROM jobs WHERE status='pending' AND next_run_at<=? AND type<>'publish'
       AND (dispatched_until IS NULL OR dispatched_until<=?) ORDER BY priority,next_run_at LIMIT ${batchSize}`, now, now);
     if (!ids.length) break;
-    const lease = new Date(ctx.now.getTime()+5*60_000).toISOString();
+    const lease = new Date(ctx.now.getTime()+DISPATCH_LEASE_MIN*60_000).toISOString();
     const claims = await ctx.sys.all<{id:string}>(`UPDATE jobs SET dispatched_until=? WHERE id IN (${ids.map(()=>"?").join(",")})
       AND status='pending' AND (dispatched_until IS NULL OR dispatched_until<=?) RETURNING id`, lease,...ids.map(x=>x.id),now);
     if (claims.length) await ctx.env.JOB_QUEUE.sendBatch(claims.map(({id})=>({body:{jobId:id}})));
@@ -338,6 +355,7 @@ export async function runJobs(
   ctx: JobContext,
   handlers: Partial<Record<string, JobHandler>> = HANDLERS,
   onlyJobId?: string,
+  onlyTypes?: JobType[],
 ): Promise<RunJobsResult> {
   const result: RunJobsResult = { processed: 0, done: 0, deferred: 0, failed: 0, exhausted: false };
   const nowIso = ctx.now.toISOString();
@@ -366,8 +384,8 @@ export async function runJobs(
     let row: JobRow | null;
     try {
       row = await ctx.sys.first<JobRow>(
-        `SELECT id, type, account_id, state_json, status, priority, next_run_at, attempts FROM jobs WHERE status='pending' AND next_run_at<=? ${onlyJobId ? "AND id=?" : ""} ORDER BY priority ASC, next_run_at ASC LIMIT 1`,
-        nowIso, ...(onlyJobId ? [onlyJobId] : []),
+        `SELECT id, type, account_id, state_json, status, priority, next_run_at, attempts FROM jobs WHERE status='pending' AND next_run_at<=? ${onlyJobId ? "AND id=?" : ""} ${onlyTypes?.length ? `AND type IN (${onlyTypes.map(() => "?").join(",")})` : ""} ORDER BY priority ASC, next_run_at ASC LIMIT 1`,
+        nowIso, ...(onlyJobId ? [onlyJobId] : []), ...(onlyTypes ?? []),
       );
     } catch (e) {
       if (!isBudgetExceeded(e)) throw e;

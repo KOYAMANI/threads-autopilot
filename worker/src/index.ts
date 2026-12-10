@@ -8,7 +8,7 @@
  */
 import type { Env } from "./env";
 import { createApp } from "./app";
-import { createJobContext, createSchedulerContext, enqueueForCron, runJobs, dispatchJobs } from "./lib/jobs";
+import { createJobContext, createSchedulerContext, enqueueForCron, runJobs, dispatchJobs, runDuePublishes } from "./lib/jobs";
 import { createSchedulerHealthDb, recordSchedulerStart, recordSchedulerFinish } from "./lib/scheduler-health";
 import { enqueueSheetSyncs } from "./jobs/sheets";
 import { handleAction } from "./routes/action";
@@ -80,6 +80,9 @@ export default {
           await enqueueSheetSyncs(jobCtx);
           if (env.JOB_QUEUE) await dispatchJobs(jobCtx);
           else if (env.WORKERS_PLAN !== "free") await runJobs(jobCtx);
+          // 予約投稿は Queue の混み具合に関係なく、この場で出す（DECISIONS 2026-12-10）。
+          // 予算は積む・送る側と分ける（あちらが使い切っても投稿は止めない）
+          await runDuePublishes(env);
           await recordSchedulerFinish(healthDb, event.cron, runId, "success");
         } catch {
           try { await recordSchedulerFinish(healthDb, event.cron, runId, "error"); }
