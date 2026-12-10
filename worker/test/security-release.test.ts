@@ -11,6 +11,7 @@ import {
   runJobs,
   dispatchJobs,
   DISPATCH_LEASE_MIN,
+  runDuePublishes,
 } from "../src/lib/jobs";
 
 beforeEach(async () => {
@@ -131,6 +132,20 @@ it("publish jobs skip the shared queue and run from the minutely cron (DECISIONS
   const handler = async (_c: unknown, job: { id: string }) => { ran.push(job.id); };
   await runJobs(makeJobContext(env), { publish: handler, cleanup: handler }, undefined, ["publish"]);
   expect(ran).toEqual([publishId]);
+});
+it("the minutely cron waits inside its minute for the next thread step instead of the next cron", async () => {
+  let now = Date.parse("2026-12-10T00:00:00.000Z");
+  const first = (await enqueueJob(makeJobContext(env, { now: new Date(now) }), "publish", { force: true }))!;
+  const second = (await enqueueJob(makeJobContext(env, { now: new Date(now + 20_000) }), "publish", { force: true, nextRunAt: new Date(now + 20_000) }))!;
+  const late = (await enqueueJob(makeJobContext(env, { now: new Date(now) }), "publish", { force: true, nextRunAt: new Date(now + 70_000) }))!;
+  const waits: number[] = [];
+  await runDuePublishes(env, { start: now, clock: () => now, sleep: async (ms) => { waits.push(ms); now += ms; } });
+  const status = async (id: string) => (await testDb().first<{ status: string }>("SELECT status FROM jobs WHERE id=?", id))?.status;
+  expect(await status(first)).toBe("done");
+  expect(await status(second)).toBe("done");
+  // 次の cron の分は、その cron に任せる
+  expect(await status(late)).toBe("pending");
+  expect(waits).toEqual([20_500]);
 });
 it("logout removes only the current device push registration; AI deletion clears server key", async () => {
   const a = await registerUser(),

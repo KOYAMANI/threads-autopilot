@@ -271,9 +271,33 @@ export async function enqueuePendingPublishes(ctx: JobContext): Promise<void> {
  * Queue は1本ずつしか処理しないので、毎晩の分析の取り直し（約800本）の後ろに並ぶと朝の投稿が1時間遅れた。
  * プランに関係なく全員この方式。
  */
-/** 毎分の cron で、時刻の来た publish ジョブだけを実行する。Queue 側と同時に走っても `runJobs` の取り合い防止で1回になる */
-export async function runDuePublishes(env: Env, now = new Date()): Promise<RunJobsResult> {
-  return runJobs(createJobContext(env, now), HANDLERS, undefined, ["publish"]);
+/** 1回の cron で続きを待つ長さ。次の cron（1分後）と重ならないよう少し手前で止める */
+export const PUBLISH_WINDOW_MS = 55_000;
+
+/**
+ * 毎分の cron で、時刻の来た publish ジョブを実行する。Queue 側や次の cron と同時に走っても
+ * `runJobs` の取り合い防止で1回になる。
+ * ツリーは1投稿ごとに10〜30秒待つ（`next_step_at`）。cron を待つと1投稿1分かかるので、
+ * この cron の中で次の時刻まで待って続ける（DECISIONS 2026-12-10）
+ */
+export async function runDuePublishes(
+  env: Env,
+  options: { start?: number; clock?: () => number; sleep?: (ms: number) => Promise<void> } = {},
+): Promise<void> {
+  const clock = options.clock ?? Date.now;
+  const sleep = options.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const deadline = (options.start ?? clock()) + PUBLISH_WINDOW_MS;
+  for (;;) {
+    await runJobs(createJobContext(env, new Date(clock())), HANDLERS, undefined, ["publish"]);
+    const next = await systemDb(env).first<{ at: string | null }>(
+      "SELECT MIN(next_run_at) AS at FROM jobs WHERE type='publish' AND status='pending'",
+    );
+    if (!next?.at) return;
+    // 走っている最中の取り合いなどで、時刻の過ぎたジョブが残ることもある。空回りしないよう最低2秒あける
+    const wait = Math.max(2000, Date.parse(next.at) - clock() + 500);
+    if (clock() + wait >= deadline) return;
+    await sleep(wait);
+  }
 }
 
 /**

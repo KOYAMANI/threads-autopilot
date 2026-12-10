@@ -82,7 +82,7 @@ export default {
           else if (env.WORKERS_PLAN !== "free") await runJobs(jobCtx);
           // 予約投稿は Queue の混み具合に関係なく、この場で出す（DECISIONS 2026-12-10）。
           // 予算は積む・送る側と分ける（あちらが使い切っても投稿は止めない）
-          await runDuePublishes(env);
+          await runDuePublishes(env, { start: event.scheduledTime });
           await recordSchedulerFinish(healthDb, event.cron, runId, "success");
         } catch {
           try { await recordSchedulerFinish(healthDb, event.cron, runId, "error"); }
