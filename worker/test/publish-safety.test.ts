@@ -132,3 +132,174 @@ describe("publication safety ledger", () => {
     expect((await row(manual)).status).toBe("done");
   });
 });
+
+describe("publishes whose outcome is unknown (DECISIONS 2026-12-17)", () => {
+  async function run(accountId: string, now = NOW, timeMs?: number) {
+    const ctx = makeJobContext(free, { now, ...(timeMs ? { timeMs } : {}) });
+    return publishJob(ctx, { id: "test-publish", accountId, type: "publish", attempts: 0, state: {} });
+  }
+
+  it("does not post the root again after a timeout that Threads actually published", async () => {
+    const f = await fixture();
+    const id = await insert(f.accountId, { comments: ["続きのコメント"] });
+    const real = threads.createTextPost;
+    const create = vi.spyOn(threads, "createTextPost").mockImplementationOnce(async (...args) => {
+      await real(...args);
+      throw new Error("The operation was aborted due to timeout");
+    });
+    await run(f.accountId);
+    const stuck = await row(id);
+    expect(stuck.status).toBe("publishing");
+    expect(stuck.publish_started_at).toBeTruthy();
+    expect(JSON.parse(stuck.result_ids_json)).toEqual([]);
+    // 15 秒後に一覧で確かめる
+    const wait = Date.parse(stuck.next_step_at!) - NOW.getTime();
+    expect(wait).toBeGreaterThanOrEqual(15_000);
+    expect(wait).toBeLessThan(16_000);
+
+    await run(f.accountId, new Date(NOW.getTime() + 16_000));
+    const recovered = await row(id);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(recovered.result_ids_json)).toHaveLength(1);
+    expect(recovered.publish_started_at).toBeNull();
+    expect(recovered.root_published_at).toBe(stuck.publish_started_at);
+    expect(recovered.step).toBe(2);
+    expect(recovered.error).toBeNull();
+
+    await run(f.accountId, new Date(NOW.getTime() + 120_000));
+    expect((await row(id)).status).toBe("done");
+    expect(create).toHaveBeenCalledTimes(2); // the comment, once
+  });
+
+  it("never re-sends on its own: a post missing from the list ends as 'please check', and only the user's retry sends it", async () => {
+    const f = await fixture();
+    const id = await insert(f.accountId);
+    vi.spyOn(threads, "createTextPost").mockRejectedValueOnce(new Error("The operation was aborted due to timeout"));
+    await run(f.accountId);
+    const create = vi.spyOn(threads, "createTextPost");
+    create.mockClear();
+    for (const sec of [16, 31, 60, 120, 180, 240]) await run(f.accountId, new Date(NOW.getTime() + sec * 1000));
+    expect(create).not.toHaveBeenCalled();
+    expect((await row(id)).status).toBe("publishing");
+
+    await run(f.accountId, new Date(NOW.getTime() + 10 * 60_000));
+    expect(create).not.toHaveBeenCalled();
+    const failed = await row(id);
+    expect(failed.status).toBe("failed");
+    expect(failed.error).toContain("確かめられませんでした");
+    expect(failed.publish_started_at).toBeTruthy();
+
+    // 利用者が Threads を見て「もう一度投稿」を押したときだけ送る
+    const { publishQueueItemNow } = await import("../src/lib/queue-ops");
+    const ctx = makeJobContext(free, { now: new Date(NOW.getTime() + 11 * 60_000) });
+    const res = await publishQueueItemNow({ env: free, db: ctx.db, budget: ctx.budget } as never, f.account, id);
+    expect(res.ok).toBe(true);
+    expect((await row(id)).publish_started_at).toBeNull();
+  });
+
+  it("treats a Threads 500 / unknown error on publish as 'unknown', not as a failure to retry", async () => {
+    const f = await fixture();
+    const id = await insert(f.accountId);
+    vi.spyOn(threads, "createTextPost").mockRejectedValueOnce(
+      new threads.ThreadsApiError({ code: 1, message: "An unknown error has occurred.", raw: "" }),
+    );
+    await run(f.accountId);
+    expect((await row(id)).status).toBe("publishing");
+    expect((await row(id)).publish_started_at).toBeTruthy();
+  });
+
+  it("does not adopt an image-only post or a reply to another parent", async () => {
+    const f = await fixture();
+    const id = await insert(f.accountId, { comments: ["同じ文の返信"] });
+    // 本文は普通に出る
+    await run(f.accountId);
+    const root = JSON.parse((await row(id)).result_ids_json)[0];
+    // 返信の送信で応答が届かず、一覧には別の親への同じ文の返信だけがある
+    vi.spyOn(threads, "createTextPost").mockRejectedValueOnce(new Error("The operation was aborted due to timeout"));
+    await run(f.accountId, new Date(NOW.getTime() + 2_000));
+    expect((await row(id)).publish_started_at).toBeTruthy();
+    vi.spyOn(threads, "listReplies").mockResolvedValue({
+      data: [{ id: "other-reply", text: "同じ文の返信", is_reply: true, replied_to: { id: "someone-else" }, timestamp: new Date(NOW.getTime() + 3_000).toISOString() }],
+    });
+    await run(f.accountId, new Date(NOW.getTime() + 20_000));
+    const r = await row(id);
+    expect(JSON.parse(r.result_ids_json)).toEqual([root]);
+    expect(r.status).toBe("publishing");
+  });
+
+  it("treats an HTML 502 and a 2xx without an id as 'unknown' (keeps the mark, does not fail or move on)", async () => {
+    const f = await fixture();
+    const a = await insert(f.accountId);
+    vi.spyOn(threads, "createTextPost").mockRejectedValueOnce(new threads.ThreadsApiError(threads.parseThreadsError(502, "<html>Bad Gateway</html>")));
+    await run(f.accountId);
+    expect((await row(a)).status).toBe("publishing");
+    expect((await row(a)).publish_started_at).toBeTruthy();
+    // 502 で本文がレート制限（code 4）でも、受け付けたか分からないので後ろ倒しの再送にしない
+    const h = await fixture();
+    const c = await insert(h.accountId);
+    vi.spyOn(threads, "createTextPost").mockRejectedValueOnce(
+      new threads.ThreadsApiError(threads.parseThreadsError(502, JSON.stringify({ error: { code: 4, message: "rate" } }))),
+    );
+    await run(h.accountId);
+    expect((await row(c)).publish_started_at).toBeTruthy();
+    expect((await row(c)).status).toBe("publishing");
+
+    const g = await fixture();
+    const b = await insert(g.accountId, { comments: ["返信"] });
+    vi.spyOn(threads, "createTextPost").mockResolvedValueOnce({} as { id: string });
+    await run(g.accountId);
+    const r = await row(b);
+    expect(JSON.parse(r.result_ids_json)).toEqual([]);
+    expect(r.publish_started_at).toBeTruthy();
+  });
+
+  it("keeps checking (then asks the user) when the list itself cannot be read", async () => {
+    const f = await fixture();
+    const id = await insert(f.accountId);
+    vi.spyOn(threads, "createTextPost").mockRejectedValueOnce(new Error("The operation was aborted due to timeout"));
+    await run(f.accountId);
+    vi.spyOn(threads, "listThreads").mockRejectedValue(new TypeError("Network connection lost"));
+    await run(f.accountId, new Date(NOW.getTime() + 16_000));
+    expect((await row(id)).status).toBe("publishing");
+    await run(f.accountId, new Date(NOW.getTime() + 10 * 60_000));
+    expect((await row(id)).status).toBe("failed");
+    expect((await row(id)).error).toContain("確かめられませんでした");
+  });
+
+  it("does not adopt a post that another unfinished thread already saved", async () => {
+    const f = await fixture();
+    const id = await insert(f.accountId);
+    const body = (await row(id)).body;
+    vi.spyOn(threads, "createTextPost").mockRejectedValueOnce(new Error("The operation was aborted due to timeout"));
+    await run(f.accountId);
+    const other = await insert(f.accountId, { status: "publishing", step: 2, comments: ["待ち"] });
+    await testDb().run("UPDATE queue SET result_ids_json=?, next_step_at=? WHERE id=?", JSON.stringify(["taken-root"]), new Date(NOW.getTime() + 3600_000).toISOString(), other);
+    vi.spyOn(threads, "listThreads").mockResolvedValue({
+      data: [{ id: "taken-root", text: body, is_reply: false, timestamp: new Date(NOW.getTime() + 1_000).toISOString() }],
+    });
+    await run(f.accountId, new Date(NOW.getTime() + 16_000));
+    expect(JSON.parse((await row(id)).result_ids_json)).toEqual([]);
+  });
+
+  it("finishes instead of re-posting the last reply when its ID was saved but the run died before 'done'", async () => {
+    const f = await fixture();
+    const id = await insert(f.accountId, { status: "publishing", step: 2, comments: ["最後の返信"] });
+    await testDb().run("UPDATE queue SET result_ids_json=?, root_published_at=? WHERE id=?", JSON.stringify(["root-x", "reply-x"]), NOW.toISOString(), id);
+    const create = vi.spyOn(threads, "createTextPost");
+    await run(f.accountId);
+    expect(create).not.toHaveBeenCalled();
+    expect((await row(id)).status).toBe("done");
+  });
+
+  it("does not start a publish it cannot wait for until the end", async () => {
+    const f = await fixture();
+    const id = await insert(f.accountId);
+    const create = vi.spyOn(threads, "createTextPost");
+    await expect(run(f.accountId, NOW, 10_000)).rejects.toThrow();
+    expect(create).not.toHaveBeenCalled();
+    expect((await row(id)).publish_started_at).toBeNull();
+    await run(f.accountId);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect((await row(id)).status).toBe("done");
+  });
+});

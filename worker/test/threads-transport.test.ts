@@ -60,3 +60,15 @@ describe("時間予算と timeout（2026-10-21）", () => {
     ).rejects.toMatchObject({ name: "TimeoutError" });
   });
 });
+
+describe("5xx はレート制限の本文でも送り直さない（DECISIONS 2026-12-17）", () => {
+  it("502 + code 4 は1回だけ送り、HTTP の状態コードを残して投げる", async () => {
+    const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify({ error: { code: 4, message: "rate" } }), { status: 502 }),
+    );
+    await expect(
+      call("test-private-token", "POST", "/me/threads", { text: "x" }, { env, budget: createBudget(), sleep: async () => {} }),
+    ).rejects.toMatchObject({ code: 4, httpStatus: 502 });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+});

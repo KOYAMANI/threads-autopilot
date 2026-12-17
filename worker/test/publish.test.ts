@@ -511,7 +511,13 @@ describe("続きの予約（DECISIONS 2026-10-21: コメント間隔 30 秒を�
 
     const row = (await readQueue(qid))!;
     expect(row.status).toBe("publishing");
-    expect(Date.parse(row.next_step_at!)).toBe(NOW.getTime() + 30_000);
+    // 間隔は「実際に出た時刻」から数える（論理時刻 + 実際にかかった数ミリ秒）
+    const near = (iso: string | null | undefined, ms: number) => {
+      const d = Date.parse(iso!) - ms;
+      expect(d).toBeGreaterThanOrEqual(0);
+      expect(d).toBeLessThan(1000);
+    };
+    near(row.next_step_at, NOW.getTime() + 30_000);
 
     const jobs = await testDb().all<{ id: string; status: string; next_run_at: string; dispatched_until: string | null }>(
       "SELECT id, status, next_run_at, dispatched_until FROM jobs WHERE type='publish' AND account_id=?",
@@ -520,10 +526,10 @@ describe("続きの予約（DECISIONS 2026-10-21: コメント間隔 30 秒を�
     expect(jobs).toHaveLength(1);
     expect(jobs[0]!.status).toBe("pending");
     expect(jobs[0]!.next_run_at).toBe(row.next_step_at);
-    expect(jobs[0]!.dispatched_until).toBe(new Date(NOW.getTime() + 30_000 + 90_000).toISOString());
+    near(jobs[0]!.dispatched_until, NOW.getTime() + 30_000 + 90_000);
     expect(send).toHaveBeenCalledTimes(1);
     expect(send.mock.calls[0]![0]).toEqual({ jobId: jobs[0]!.id });
-    expect(send.mock.calls[0]![1]).toEqual({ delaySeconds: 31 });
+    expect([31, 32]).toContain((send.mock.calls[0]![1] as { delaySeconds: number }).delaySeconds);
 
     // 毎分の cron が同じ行を見ても、publish ジョブは増えない
     const { enqueuePendingPublishes } = await import("../src/lib/jobs");
@@ -531,10 +537,10 @@ describe("続きの予約（DECISIONS 2026-10-21: コメント間隔 30 秒を�
     expect(await testDb().first("SELECT COUNT(*) n FROM jobs WHERE type='publish' AND account_id=?", accountId)).toEqual({ n: 1 });
 
     // 時刻が来たら続きが出て、2本目の続きも同じく予約される
-    await runJobs(makeJobContext(e, { now: new Date(NOW.getTime() + 31_000) }), undefined, jobs[0]!.id);
+    await runJobs(makeJobContext(e, { now: new Date(NOW.getTime() + 32_000) }), undefined, jobs[0]!.id);
     const after = (await readQueue(qid))!;
     expect(JSON.parse(after.result_ids_json)).toHaveLength(2);
-    expect(Date.parse(after.next_step_at!)).toBe(NOW.getTime() + 61_000);
+    near(after.next_step_at, NOW.getTime() + 62_000);
     expect(send).toHaveBeenCalledTimes(2);
   });
 
@@ -549,7 +555,9 @@ describe("続きの予約（DECISIONS 2026-10-21: コメント間隔 30 秒を�
     const job = await testDb().first<{ dispatched_until: string | null; next_run_at: string }>(
       "SELECT dispatched_until, next_run_at FROM jobs WHERE type='publish' AND account_id=? AND status='pending'", accountId);
     expect(job?.dispatched_until).toBeNull();
-    expect(Date.parse(job!.next_run_at)).toBe(NOW.getTime() + 30_000);
+    const d = Date.parse(job!.next_run_at) - (NOW.getTime() + 30_000);
+    expect(d).toBeGreaterThanOrEqual(0);
+    expect(d).toBeLessThan(1000);
   });
 
   it("同じアカウントの publish が走っていたら、続きのジョブは何もしない", async () => {

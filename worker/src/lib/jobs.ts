@@ -11,7 +11,7 @@
  * - 失敗は `attempts` を増やし、指数バックオフ（1,2,4,8分）で5回まで。以後 `failed`
  */
 import { envInt, type Env } from "../env";
-import { budgetFromEnv, createBudget, isBudgetExceeded, type Budget } from "./budget";
+import { budgetFromEnv, createBudget, isBudgetExceeded, type Budget, type CountBudget } from "./budget";
 import { createDb, type Db } from "./db";
 import { markNeedsReauth, isReauthError } from "./accounts";
 import { redact } from "./redact";
@@ -249,21 +249,29 @@ async function enqueueForCronInner(ctx: JobContext, cron: string): Promise<void>
   await ctx.sys.run("DELETE FROM cron_sweeps WHERE done=1 AND period<?", new Date(ctx.now.getTime()-7*86400_000).toISOString());
 }
 
+/** `publishJob` が拾う条件と同じ（`q` は queue）。最後の `?` に autopilotRunning を渡す */
+const PUBLISHABLE = `AND (q.status='publishing' OR q.source<>'autopilot' OR (? AND EXISTS (
+  SELECT 1 FROM autopilot ap WHERE ap.account_id=q.account_id AND ap.enabled=1)))`;
+
 /** Atomic insertion avoids concurrent cron invocations creating duplicate active publish jobs. */
 export async function enqueuePendingPublishes(ctx: JobContext): Promise<void> {
   const now = ctx.now.toISOString();
+  // publishJob が実際に拾う行だけ（止めているオートパイロットの予約でジョブを積み続けて空回りしない）
+  const ap = autopilotRunning(ctx.env) ? 1 : 0;
   // 先の予約用に待機している publish があると、下の INSERT は積まない。そのまま待つと
   // 期限の来た投稿が先の予約の時刻まで止まるので、前倒しする（2026-10-22 の不具合）
   await ctx.sys.run(`UPDATE jobs SET next_run_at=?, updated_at=? WHERE type='publish' AND status='pending' AND next_run_at>?
     AND EXISTS (SELECT 1 FROM queue q JOIN accounts a ON a.id=q.account_id WHERE q.account_id=jobs.account_id AND a.status='ok'
-      AND q.status IN ('scheduled','publishing') AND q.scheduled_at<=? AND (q.next_step_at IS NULL OR q.next_step_at<=?))`,
-    now, now, now, now, now);
+      AND q.status IN ('scheduled','publishing') AND q.scheduled_at<=? AND (q.next_step_at IS NULL OR q.next_step_at<=?)
+      ${PUBLISHABLE})`,
+    now, now, now, now, now, ap);
   await ctx.sys.run(`INSERT INTO jobs(id,type,account_id,state_json,status,priority,next_run_at,attempts,created_at,updated_at)
     SELECT lower(hex(randomblob(16))), 'publish', a.id, '{}','pending',1,?,0,?,? FROM accounts a
     WHERE a.status='ok' AND EXISTS (SELECT 1 FROM queue q WHERE q.account_id=a.id
-      AND q.status IN ('scheduled','publishing') AND q.scheduled_at<=? AND (q.next_step_at IS NULL OR q.next_step_at<=?))
+      AND q.status IN ('scheduled','publishing') AND q.scheduled_at<=? AND (q.next_step_at IS NULL OR q.next_step_at<=?)
+      ${PUBLISHABLE})
     AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.account_id=a.id AND j.type='publish' AND j.status IN ('pending','running'))
-    ORDER BY a.id LIMIT 1000`, now,now,now,now,now);
+    ORDER BY a.id LIMIT 1000`, now,now,now,now,now, ap);
 }
 
 /**
@@ -274,30 +282,110 @@ export async function enqueuePendingPublishes(ctx: JobContext): Promise<void> {
 /** 1回の cron で続きを待つ長さ。次の cron（1分後）と重ならないよう少し手前で止める */
 export const PUBLISH_WINDOW_MS = 55_000;
 
+/** cron で同時に進めるアカウント数。1人の Threads が遅くても、ほかの人の投稿を待たせない */
+export const PUBLISH_CONCURRENCY = 4;
+/** cron で publish ジョブ1本に渡す時間予算。公開の応答を30秒まで待てるようにする（DECISIONS 2026-12-17） */
+export const PUBLISH_JOB_BUDGET_MS = 45_000;
+
+/** D1 は Worker の1回の起動で1000クエリまで（有料プラン）。cron 全体でこれを超えないようにする */
+export const D1_QUERIES_PER_INVOCATION = 1000;
+/** cron の publish ジョブ1本が使ってよい作業用クエリ数（超えたら続きは次の回。台帳の分は別に数える） */
+export const PUBLISH_JOB_DB_QUERIES = 90;
+/** ジョブ1本が台帳（jobs）に使う分の見込み */
+const PUBLISH_JOB_SYS_QUERIES = 15;
+
+/** この起動で使ったクエリ数を数える（止めはしない。止めるかどうかは係が取る前に見る） */
+type Tally = { used: number };
+function tallied(c: CountBudget, tally: Tally): CountBudget {
+  return {
+    use(n = 1) {
+      tally.used += n;
+      c.use(n);
+    },
+    get used() {
+      return c.used;
+    },
+    get limit() {
+      return c.limit;
+    },
+    get remaining() {
+      return c.remaining;
+    },
+  };
+}
+
+/** cron の publish 用の文脈。ジョブ1本ごとに新しい時間予算を作り（全員で1つを分け合わない）、クエリは起動全体でも数える */
+function publishContext(env: Env, now: Date, tally: Tally): JobContext {
+  const base = budgetFromEnv(env);
+  const own = createBudget({
+    subrequests: base.subrequests.limit,
+    dbQueries: Math.min(base.dbQueries.limit, PUBLISH_JOB_DB_QUERIES),
+    timeMs: Math.max(base.timeMs.limit, PUBLISH_JOB_BUDGET_MS),
+  });
+  const budget: Budget = { subrequests: own.subrequests, timeMs: own.timeMs, dbQueries: tallied(own.dbQueries, tally) };
+  const ledger = createBudget({ dbQueries: JOB_BOOKKEEPING_QUERIES, subrequests: 0, timeMs: Number.MAX_SAFE_INTEGER });
+  const sys = createDb(env.DB, { ...ledger, dbQueries: tallied(ledger.dbQueries, tally) });
+  return { env, db: createDb(env.DB, budget), sys, budget, now };
+}
+
 /**
  * 毎分の cron で、時刻の来た publish ジョブを実行する。Queue 側や次の cron と同時に走っても
- * `runJobs` の取り合い防止で1回になる。
- * ツリーは1投稿ごとに10〜30秒待つ（`next_step_at`）。cron を待つと1投稿1分かかるので、
- * この cron の中で次の時刻まで待って続ける（DECISIONS 2026-12-10）
+ * `runJobs` の取り合い防止と `publish_started_at` で1回になる。
+ *
+ * cron は毎分0秒ちょうどには起きない（本番では毎分 50 秒台）。起きた時点で期限の来たものだけ
+ * 出していたので、9:00 の予約が 9:00:53 や 9:01:0x に出ていた。この cron の 55 秒の間に
+ * 期限が来る予約・ツリーの続きは、その時刻まで待って出す（DECISIONS 2026-12-10 / 2026-12-17）。
+ * アカウントは `PUBLISH_CONCURRENCY` 人ずつ並べて進め、ジョブ1本ごとに新しい時間予算で回す。
  */
 export async function runDuePublishes(
   env: Env,
-  options: { start?: number; clock?: () => number; sleep?: (ms: number) => Promise<void> } = {},
+  options: {
+    start?: number;
+    clock?: () => number;
+    sleep?: (ms: number) => Promise<void>;
+    concurrency?: number;
+    /** この起動ですでに使ったクエリ数（cron の前半ぶん） */
+    usedQueries?: number;
+    queryLimit?: number;
+  } = {},
 ): Promise<void> {
   const clock = options.clock ?? Date.now;
   const sleep = options.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const deadline = (options.start ?? clock()) + PUBLISH_WINDOW_MS;
-  for (;;) {
-    await runJobs(createJobContext(env, new Date(clock())), HANDLERS, undefined, ["publish"]);
-    const next = await systemDb(env).first<{ at: string | null }>(
-      "SELECT MIN(next_run_at) AS at FROM jobs WHERE type='publish' AND status='pending'",
-    );
-    if (!next?.at) return;
-    // 走っている最中の取り合いなどで、時刻の過ぎたジョブが残ることもある。空回りしないよう最低2秒あける
-    const wait = Math.max(2000, Date.parse(next.at) - clock() + 500);
-    if (clock() + wait >= deadline) return;
-    await sleep(wait);
-  }
+  const concurrency = options.concurrency ?? PUBLISH_CONCURRENCY;
+  const tally: Tally = { used: options.usedQueries ?? 0 };
+  // 新しく取るのは、走っている係が全員上限まで使っても D1 の上限に収まるあいだだけ。
+  // 取れなかった分は次の cron（1分後）が続きから出す
+  const stopAt =
+    (options.queryLimit ?? D1_QUERIES_PER_INVOCATION) - concurrency * (PUBLISH_JOB_DB_QUERIES + PUBLISH_JOB_SYS_QUERIES) - 20;
+  const roomLeft = () => tally.used < stopAt;
+  const sysBase = createBudget({ dbQueries: JOB_BOOKKEEPING_QUERIES, subrequests: 0, timeMs: Number.MAX_SAFE_INTEGER });
+  const sys = createDb(env.DB, { ...sysBase, dbQueries: tallied(sysBase.dbQueries, tally) });
+  // 4つの係がそれぞれ「積む → 1本取って進める → 無ければ次の時刻まで待つ」を回す。
+  // 1人が30秒待っている間も、ほかの係が次の予約を時刻どおりに出せる
+  const worker = async () => {
+    for (let i = 0; i < MAX_JOBS_PER_RUN * 2 && clock() < deadline && roomLeft(); i++) {
+      await enqueuePendingPublishes(publishContext(env, new Date(clock()), tally));
+      const r = await runJobs(publishContext(env, new Date(clock()), tally), HANDLERS, undefined, ["publish"], 1);
+      if (r.processed > 0) continue;
+      const nowIso = new Date(clock()).toISOString();
+      const untilIso = new Date(deadline).toISOString();
+      const next = await sys.first<{ at: string | null }>(
+        `SELECT MIN(at) AS at FROM (
+           SELECT MIN(next_run_at) AS at FROM jobs WHERE type='publish' AND status='pending' AND next_run_at>?
+           UNION ALL SELECT MIN(scheduled_at) FROM queue WHERE status='scheduled' AND scheduled_at>? AND scheduled_at<?
+           UNION ALL SELECT MIN(next_step_at) FROM queue WHERE status='publishing' AND next_step_at>? AND next_step_at<?)`,
+        nowIso, nowIso, untilIso, nowIso, untilIso,
+      );
+      if (!next?.at) return;
+      // 期限ちょうどに起きると `<=now` の比較で取りこぼすので少し後に。時刻の過ぎたのに取れなかった
+      // ジョブは、同じアカウントを走らせている係が終わったあとに拾う（ここでは待たない）
+      const wait = Math.max(1000, Date.parse(next.at) - clock() + 300);
+      if (clock() + wait >= deadline) return;
+      await sleep(wait);
+    }
+  };
+  await Promise.all(Array.from({ length: options.concurrency ?? PUBLISH_CONCURRENCY }, worker));
 }
 
 /**
@@ -380,6 +468,7 @@ export async function runJobs(
   handlers: Partial<Record<string, JobHandler>> = HANDLERS,
   onlyJobId?: string,
   onlyTypes?: JobType[],
+  maxJobs?: number,
 ): Promise<RunJobsResult> {
   const result: RunJobsResult = { processed: 0, done: 0, deferred: 0, failed: 0, exhausted: false };
   const nowIso = ctx.now.toISOString();
@@ -393,7 +482,8 @@ export async function runJobs(
 
   } catch (e) { if (!isBudgetExceeded(e)) throw e; return { ...result, exhausted: true }; }
 
-  for (let i = 0; i < (onlyJobId || ctx.env.WORKERS_PLAN === "free" ? 1 : MAX_JOBS_PER_RUN); i++) {
+  const limit = onlyJobId || ctx.env.WORKERS_PLAN === "free" ? 1 : (maxJobs ?? MAX_JOBS_PER_RUN);
+  for (let i = 0; i < limit; i++) {
     // 予算が尽きていたらここで止める（次の5分で続きから）
     try {
       ctx.budget.timeMs.check();
@@ -405,11 +495,19 @@ export async function runJobs(
     // 台帳の読み書き自体が予算切れになることもある（ジョブの本数が多いとき）。
     // その場合も「打ち切って次回」に倒す — ここで throw すると、この呼び出しで
     // すでに終わらせたジョブの結果まで巻き添えで捨てることになる（M6 で実際に踏んだ）
+    // 選ぶのと押さえるのを1文で行う（並べて回したとき、全員が同じ1本を取り合って空振りしないように）。
+    // 同じアカウントの publish が走っている間は、そのアカウントの publish は取らない（DECISIONS 2026-12-17）
     let row: JobRow | null;
     try {
       row = await ctx.sys.first<JobRow>(
-        `SELECT id, type, account_id, state_json, status, priority, next_run_at, attempts FROM jobs WHERE status='pending' AND next_run_at<=? ${onlyJobId ? "AND id=?" : ""} ${onlyTypes?.length ? `AND type IN (${onlyTypes.map(() => "?").join(",")})` : ""} ORDER BY priority ASC, next_run_at ASC LIMIT 1`,
-        nowIso, ...(onlyJobId ? [onlyJobId] : []), ...(onlyTypes ?? []),
+        `UPDATE jobs SET status='running', updated_at=? WHERE status='pending' AND id=(
+           SELECT j.id FROM jobs j WHERE j.status='pending' AND j.next_run_at<=?
+             ${onlyJobId ? "AND j.id=?" : ""}
+             ${onlyTypes?.length ? `AND j.type IN (${onlyTypes.map(() => "?").join(",")})` : ""}
+             AND NOT (j.type='publish' AND EXISTS (SELECT 1 FROM jobs r WHERE r.type='publish' AND r.account_id=j.account_id AND r.status='running'))
+           ORDER BY j.priority ASC, j.next_run_at ASC LIMIT 1)
+         RETURNING id, type, account_id, state_json, status, priority, next_run_at, attempts`,
+        nowIso, nowIso, ...(onlyJobId ? [onlyJobId] : []), ...(onlyTypes ?? []),
       );
     } catch (e) {
       if (!isBudgetExceeded(e)) throw e;
@@ -417,22 +515,6 @@ export async function runJobs(
       break;
     }
     if (!row) break;
-
-    // 取り合いを避けるため status='pending' 付きで押さえる
-    let claimed = false;
-    try {
-      const claim = await ctx.sys.run(
-        "UPDATE jobs SET status='running', updated_at=? WHERE id=? AND status='pending'",
-        nowIso,
-        row.id,
-      );
-      claimed = claim.changes > 0;
-    } catch (e) {
-      if (!isBudgetExceeded(e)) throw e;
-      result.exhausted = true;
-      break;
-    }
-    if (!claimed) continue;
 
     const job: RunningJob = {
       id: row.id,

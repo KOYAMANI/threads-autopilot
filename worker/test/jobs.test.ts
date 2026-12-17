@@ -161,10 +161,10 @@ describe("台帳の予算が尽きたとき（SPEC §8.1）", () => {
       ids.push(id!);
     }
 
-    // 台帳の予算を絞る。runJobs は1本あたり3クエリ（拾う・押さえる・畳む）使うので、
-    // 8クエリ = stale の巻き戻し1 + 2本ぶん(6) + 3本目の SELECT で尽きる
+    // 台帳の予算を絞る。runJobs は1本あたり2クエリ（拾って押さえる・畳む）使うので、
+    // 7クエリ = stale の巻き戻し1 + 3本ぶん(6) + 4本目の取得で尽きる
     const tight = makeJobContext(env, { now: NOW });
-    tight.sys = createDb(env.DB, createBudget({ dbQueries: 8, subrequests: 0, timeMs: 1e9 }));
+    tight.sys = createDb(env.DB, createBudget({ dbQueries: 7, subrequests: 0, timeMs: 1e9 }));
 
     const noop: JobHandler = async () => {};
     const res = await runJobs(tight, { cleanup: noop });

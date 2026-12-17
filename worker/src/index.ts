@@ -82,7 +82,8 @@ export default {
           else if (env.WORKERS_PLAN !== "free") await runJobs(jobCtx);
           // 予約投稿は Queue の混み具合に関係なく、この場で出す（DECISIONS 2026-12-10）。
           // 予算は積む・送る側と分ける（あちらが使い切っても投稿は止めない）
-          await runDuePublishes(env, { start: event.scheduledTime });
+          // D1 の1起動あたりの上限は cron 全体で数える（前半で使った分を渡す）
+          await runDuePublishes(env, { start: event.scheduledTime, usedQueries: jobCtx.db.queryCount + jobCtx.sys.queryCount + 10 });
           await recordSchedulerFinish(healthDb, event.cron, runId, "success");
         } catch {
           try { await recordSchedulerFinish(healthDb, event.cron, runId, "error"); }

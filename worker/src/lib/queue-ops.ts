@@ -245,6 +245,7 @@ export async function updateQueueItem(
            error=NULL, error_raw=NULL,
            step=CASE WHEN ? THEN 0 ELSE step END,
            next_step_at=NULL, container_id=NULL, container_polls=0, media_state_json=NULL,
+           publish_started_at=NULL,
            updated_at=? WHERE id=? AND account_id=? AND status=? AND updated_at=? AND status NOT IN ('publishing','done')`,
         body,
         JSON.stringify(comments),
@@ -332,10 +333,11 @@ export async function publishQueueItemNow(
   if (bad) return err("VALIDATION", bad.message, 400);
 
   const nowIso = new Date().toISOString();
-  // step と result_ids は残す。失敗からの再開で1投稿目を出し直さないため（SPEC §8.3）
+  // step と result_ids は残す。失敗からの再開で1投稿目を出し直さないため（SPEC §8.3）。
+  // 「投稿できたか確かめられなかった」印は外す。利用者が Threads を見て送り直すと決めたため（DECISIONS 2026-12-17）
   const scheduled = await db.run(
     `UPDATE queue SET status='scheduled', scheduled_at=?, next_step_at=?, slot_managed=0, error=NULL, error_raw=NULL,
-       updated_at=? WHERE id=? AND account_id=? AND status=? AND updated_at=? AND status NOT IN ('publishing','done')`,
+       publish_started_at=NULL, updated_at=? WHERE id=? AND account_id=? AND status=? AND updated_at=? AND status NOT IN ('publishing','done')`,
     nowIso, nowIso, nowIso, row.id, account.id, row.status, row.updated_at,
   );
   if (scheduled.changes === 0) return err("CONFLICT", "別の操作で状態が変わりました。最新の状態を確認してください", 409);

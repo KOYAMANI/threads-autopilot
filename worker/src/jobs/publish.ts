@@ -24,6 +24,7 @@ import { sendEmail } from "../lib/email";
 import { notifyTargets, pushToUser } from "../lib/notify";
 import { buildUpsertChunks, type Db } from "../lib/db";
 import { redact } from "../lib/redact";
+import { BudgetExceeded, isBudgetExceeded } from "../lib/budget";
 import { autopilotRunning } from "../lib/autopilot-pause";
 import { enqueueJob, type JobContext, type RunningJob } from "../lib/jobs";
 import {
@@ -41,11 +42,15 @@ import {
   createTextPost,
   getContainerStatus,
   isRateLimit,
+  listReplies,
+  listThreads,
   publishContainer,
+  REQUEST_TIMEOUT_MS,
   ThreadsApiError,
   threadsReason,
   type CallOptions,
   type ReplyControl,
+  type ThreadsMedia,
 } from "../lib/threads";
 
 /** コンテナを IN_PROGRESS で待てる回数（SPEC §8.3）。超えたら failed。 */
@@ -58,6 +63,16 @@ export const REPLY_CONTAINER_WAIT_SEC = 10;
 export const REPLY_POLL_SEC = 15;
 /** レート制限で後ろに倒す幅（SPEC §8.3「レート制限は next_step_at を後ろにずらして再試行」）。 */
 export const RATE_LIMIT_BACKOFF_SEC = 300;
+/** 公開の応答を待つ上限。Threads が15秒を超えて返すことがあり、打ち切ると結果が分からなくなるので長めに待つ */
+export const PUBLISH_TIMEOUT_MS = 30_000;
+/** 公開の応答を待ったあとに残しておく時間（保存の書き込みぶん） */
+export const PUBLISH_MARGIN_MS = 2_000;
+/** 結果が分からない公開を、最初に Threads の一覧で確かめるまでの時間（最初の1分はこの間隔） */
+export const UNCERTAIN_FIRST_CHECK_SEC = 15;
+/** 1分を過ぎてからの確かめ直しの間隔 */
+export const UNCERTAIN_RECHECK_SEC = 60;
+/** この時間たっても確かめられなければ、送り直さずに「要確認」の失敗にして知らせる */
+export const UNCERTAIN_GIVE_UP_MS = 5 * 60_000;
 /** 1回のジョブ実行で進めるステップ数の上限（暴走ガード）。 */
 export const MAX_STEPS_PER_RUN = 40;
 
@@ -111,7 +126,11 @@ async function patchQueue(
   if (patch.mediaChildren !== undefined) {
     put("media_state_json=?", patch.mediaChildren ? JSON.stringify({ children: patch.mediaChildren }) : null);
   }
-  if (patch.resultIds !== undefined) put("result_ids_json=?", JSON.stringify(patch.resultIds));
+  if (patch.resultIds !== undefined) {
+    put("result_ids_json=?", JSON.stringify(patch.resultIds));
+    // 応答を保存できたので「送ったが結果が分からない」印を外す
+    sets.push("publish_started_at=NULL");
+  }
   if (patch.rootPublishedAt !== undefined) put("root_published_at=COALESCE(root_published_at,?)", patch.rootPublishedAt);
   if (patch.error !== undefined) put("error=?", patch.error);
   if (patch.errorRaw !== undefined) put("error_raw=?", patch.errorRaw);
@@ -442,6 +461,188 @@ async function advanceMedia(
   return "wait";
 }
 
+/* ── 取り消せない公開（DECISIONS 2026-12-17） ─────────── */
+
+/**
+ * Threads がはっきり「受け付けなかった」と答えたか。
+ * 1/2（unknown / service）、HTTP 5xx（502 の HTML など、`code` に HTTP の番号が入る）、
+ * 成功の応答が読めなかったとき（2xx）は、公開できている可能性がある。
+ */
+function definitelyRejected(e: unknown): boolean {
+  if (!(e instanceof ThreadsApiError)) return false;
+  if ((e.httpStatus ?? 0) >= 500) return false;
+  const code = e.code;
+  if (code === 0 || code === 1 || code === 2) return false;
+  if (code >= 200 && code < 300) return false;
+  if (code >= 500 && code < 600) return false;
+  return true;
+}
+
+/**
+ * Threads への公開（本文・コメント）を1回だけ送る。
+ * - 送る前に `publish_started_at` を付け、応答を `result_ids_json` に保存したときに外す
+ *   （付けるときは step と保存済み ID も条件にする。古い状態を読んだ別の実行は送れない）
+ * - 応答を最後まで待てるだけの時間予算が無ければ、送らずに予算切れ（次の回）にする
+ * - Threads がはっきり断ったら印を外して、いつもどおり失敗・後ろ倒しにする
+ * - 時間切れ・通信断・500 系など、結果が分からないときは印を残し、少し後に `settleUncertainPublish`
+ *   で一覧を確かめる。送り直しはしない
+ * 戻り値 null は「送らなかった／結果待ち」。呼び出し側はこの行をここで止める。
+ */
+async function publishOnce<T extends { id: string }>(
+  ctx: JobContext,
+  row: QueueRow,
+  clock: () => Date,
+  call: CallOptions,
+  send: (call: CallOptions) => Promise<T>,
+): Promise<T | null> {
+  const { limit, elapsed } = ctx.budget.timeMs;
+  // 待つ長さは予算に合わせる（cron は 45 秒予算で 30 秒、Queue 経由の 20 秒予算なら 15 秒）
+  const timeoutMs = Math.min(PUBLISH_TIMEOUT_MS, Math.max(REQUEST_TIMEOUT_MS, limit - PUBLISH_MARGIN_MS - 3_000));
+  if (limit - elapsed < timeoutMs + PUBLISH_MARGIN_MS) throw new BudgetExceeded("timeMs", elapsed, limit);
+  // 応答を保存するまでの書き込みが予算切れで止まらないよう、クエリにも余裕を残して送る
+  if (ctx.budget.dbQueries.remaining < 15) {
+    throw new BudgetExceeded("dbQueries", ctx.budget.dbQueries.used, ctx.budget.dbQueries.limit);
+  }
+  if (ctx.budget.subrequests.remaining < 1) {
+    throw new BudgetExceeded("subrequests", ctx.budget.subrequests.used, ctx.budget.subrequests.limit);
+  }
+  const mark = await ctx.db.run(
+    `UPDATE queue SET publish_started_at=? WHERE id=? AND status='publishing' AND step=? AND result_ids_json=?
+       AND publish_started_at IS NULL`,
+    clock().toISOString(),
+    row.id,
+    row.step,
+    row.result_ids_json,
+  );
+  if (!mark.changes) return null;
+  try {
+    const res = await send({ ...call, timeoutMs });
+    // 成功の応答なのに ID が無い。公開できたかは分からない（保存して先へ進むと、次の返信の親が壊れる）
+    if (typeof res?.id !== "string" || res.id === "") throw new Error("Threads returned no post id");
+    return res;
+  } catch (e) {
+    if (definitelyRejected(e)) {
+      await ctx.db.run("UPDATE queue SET publish_started_at=NULL WHERE id=?", row.id);
+      throw e;
+    }
+    await patchQueue(ctx.db, ctx, row.id, {
+      nextStepAt: new Date(clock().getTime() + UNCERTAIN_FIRST_CHECK_SEC * 1000).toISOString(),
+      error: "Threads の応答が届かなかったので、投稿できたか確かめています",
+      errorRaw: redact(e instanceof Error ? `${e.name}: ${e.message}` : String(e)).slice(0, 500),
+    });
+    return null;
+  }
+}
+
+const normText = (t: string | undefined | null) => (t ?? "").normalize("NFC").replace(/\r\n?/g, "\n").trim();
+const threadsTime = (t: string | undefined) => Date.parse((t ?? "").replace(/([+-]\d{2})(\d{2})$/, "$1:$2"));
+
+/**
+ * 前回、公開を送ったまま結果が分からなかった行（`publish_started_at` あり）。
+ * Threads の自分の投稿一覧で、同じ本文・（返信なら）同じ親・送った時刻の直後の投稿を探し、
+ * 見つかればその ID で続きへ進む。見つからないうちは送り直さずに確かめ直し、
+ * `UNCERTAIN_GIVE_UP_MS` たっても確かめられなければ「要確認」の失敗にして知らせる。
+ * 自動では送り直さない（送り直すのは、利用者が Threads を見て「もう一度」を押したときだけ）。
+ */
+async function settleUncertainPublish(
+  ctx: JobContext,
+  account: AccountRow,
+  row: QueueRow,
+  token: string,
+  call: CallOptions,
+  clock: () => Date,
+): Promise<StepOutcome> {
+  const startedAt = row.publish_started_at!;
+  const startedMs = Date.parse(startedAt);
+  const comments = parseJsonArray(row.comments_json);
+  const resultIds = parseJsonArray(row.result_ids_json);
+  const isRoot = resultIds.length === 0;
+  const index = resultIds.length - 1; // コメントのとき、何番目のコメントか
+  const text = normText(isRoot ? row.body : comments[index]);
+  const parent = resultIds[resultIds.length - 1];
+
+  let found: ThreadsMedia | undefined;
+  // 画像だけの投稿は本文で見分けられないので、自動では決めない（要確認にする）
+  if (text) {
+    try {
+      const page = isRoot ? await listThreads(token, { limit: 25 }, call) : await listReplies(token, { limit: 25 }, call);
+      const candidates = (page.data ?? []).filter((m: ThreadsMedia) => {
+        if (typeof m.id !== "string" || m.id === "" || resultIds.includes(m.id)) return false;
+        if (normText(m.text) !== text) return false;
+        if (Boolean(m.is_reply) !== !isRoot) return false;
+        if (!isRoot && m.replied_to?.id !== parent) return false;
+        const at = threadsTime(m.timestamp);
+        // 送った直後に出たものだけ（Threads の時刻は秒単位なので少し前から）
+        return !Number.isNaN(at) && at >= startedMs - 5_000 && at <= startedMs + PUBLISH_TIMEOUT_MS + 60_000;
+      });
+      // ほかの予約にもう結び付いている投稿は除く（完了した予約は posts、途中の予約は result_ids_json）
+      const marks = candidates.map(() => "?").join(",");
+      const taken = candidates.length
+        ? await ctx.db.all<{ id: string }>(
+            `SELECT id FROM posts WHERE account_id=? AND queue_id IS NOT NULL AND queue_id<>? AND id IN (${marks})
+             UNION SELECT je.value AS id FROM queue q, json_each(q.result_ids_json) je
+               WHERE q.account_id=? AND q.id<>? AND je.value IN (${marks})`,
+            account.id,
+            row.id,
+            ...candidates.map((m) => m.id),
+            account.id,
+            row.id,
+            ...candidates.map((m) => m.id),
+          )
+        : [];
+      const takenIds = new Set(taken.map((t) => t.id));
+      const left = candidates.filter((m) => !takenIds.has(m.id));
+      // ひとつに決まるときだけ採る。2つ以上あれば自動では決めない（要確認へ）
+      if (left.length === 1) found = left[0];
+    } catch (e) {
+      if (isBudgetExceeded(e)) throw e;
+      // 一覧が読めなかった（Threads のエラー・通信断・時間切れ）。少し後にもう一度確かめる
+    }
+  }
+
+  if (!found) {
+    const waited = clock().getTime() - startedMs;
+    if (waited < UNCERTAIN_GIVE_UP_MS) {
+      const sec = waited < 60_000 ? UNCERTAIN_FIRST_CHECK_SEC : UNCERTAIN_RECHECK_SEC;
+      await patchQueue(ctx.db, ctx, row.id, { nextStepAt: new Date(clock().getTime() + sec * 1000).toISOString() });
+      return "stop";
+    }
+    // 印は残す（このまま自動で送り直さない）。利用者が「もう一度」を押したときに外れる
+    await failQueue(
+      ctx,
+      row,
+      `${isRoot ? "1投稿目" : `コメント${index + 1}`}が投稿できたか確かめられませんでした。Threads で確かめて、出ていなければ「もう一度投稿」を押してください`,
+      null,
+    );
+    return "continue";
+  }
+
+  const ids = [...resultIds, found.id];
+  const cleared = { containerId: null, containerPolls: 0, mediaChildren: null } as const;
+  const hasNext = isRoot ? comments.length > 0 : index + 1 < comments.length;
+  const rootPublishedAt = isRoot ? startedAt : undefined;
+  const finished = { ...row, result_ids_json: JSON.stringify(ids), publish_started_at: null, ...(rootPublishedAt ? { root_published_at: rootPublishedAt } : {}) };
+  if (hasNext) {
+    const twoStep = twoStepMode(ctx.env);
+    // 次のコメントは、見つけた投稿の時刻から間隔をあける（過ぎていればすぐ）
+    const postedMs = threadsTime(found.timestamp);
+    const nextMs = Math.max(clock().getTime(), postedMs + publishSettings(account).commentDelaySec * 1000);
+    await patchQueue(ctx.db, ctx, row.id, {
+      resultIds: ids,
+      ...(rootPublishedAt ? { rootPublishedAt } : {}),
+      ...cleared,
+      error: null,
+      errorRaw: null,
+      step: isRoot ? 2 : 2 + (index + 1) * (twoStep ? 3 : 1),
+      nextStepAt: new Date(nextMs).toISOString(),
+    });
+    return "continue";
+  }
+  await patchQueue(ctx.db, ctx, row.id, { resultIds: ids, ...(rootPublishedAt ? { rootPublishedAt } : {}), ...cleared, error: null, errorRaw: null });
+  await finishQueue(ctx, account, finished, ids);
+  return "continue";
+}
+
 /* ── 1ステップ進める ───────────────────────────────── */
 
 type StepOutcome = "continue" | "stop";
@@ -461,26 +662,34 @@ async function runStep(
   const resultIds = parseJsonArray(row.result_ids_json);
   const settings = publishSettings(account);
   const delayMs = settings.commentDelaySec * 1000;
+  // 次のコメントは「実際に出た時刻」から間隔をあける（実行の開始からではない）
+  const afterDelay = () => new Date(clock().getTime() + delayMs).toISOString();
   const replyControl = (row.reply_control as ReplyControl) || "everyone";
   const twoStep = twoStepMode(ctx.env);
   const later = (sec: number) => new Date(nowMs + sec * 1000).toISOString();
 
-  // Published root IDs are authoritative even if a recovery accidentally resets
-  // either root step. Never issue a second root while finishing the old thread.
-  if (row.step <= 1 && resultIds.length > 0) {
+  // 前回の公開の結果が分からない。送り直さず、Threads で確かめる
+  if (row.publish_started_at) return settleUncertainPublish(ctx, account, row, token, call, clock);
+
+  // 保存済みの公開 ID がいちばん確か。step がずれていたら（ID を保存した直後に落ちたなど）
+  // ID の数に合わせて直す。最後の ID まで保存済みなら完了にする（同じ返信を2回出さない）
+  if (resultIds.length > 0) {
     const doneComments = resultIds.length - 1;
     if (doneComments >= comments.length) {
       await finishQueue(ctx, account, row, resultIds);
       return "continue";
     }
-    await patchQueue(ctx.db, ctx, row.id, {
-      step: 2 + doneComments * (twoStep ? 3 : 1),
-      containerId: null,
-      containerPolls: 0,
-      mediaChildren: null,
-      nextStepAt: ctx.now.toISOString(),
-    });
-    return "continue";
+    const current = row.step <= 1 ? -1 : commentStep(row.step, twoStep).index;
+    if (current !== doneComments) {
+      await patchQueue(ctx.db, ctx, row.id, {
+        step: 2 + doneComments * (twoStep ? 3 : 1),
+        containerId: null,
+        containerPolls: 0,
+        mediaChildren: null,
+        nextStepAt: ctx.now.toISOString(),
+      });
+      return "continue";
+    }
   }
   if (row.root_published_at && resultIds.length === 0) {
     await failQueue(ctx, row, "公開済みの投稿IDを確認できないため、再投稿を停止しました", null);
@@ -515,12 +724,10 @@ async function runStep(
       await patchQueue(ctx.db, ctx, row.id, { step: 1, containerId: null, containerPolls: 0, mediaChildren: null });
       row = { ...row, step: 1, container_id: null, container_polls: 0, media_state_json: null };
     } else {
-      const created = await createTextPost(
-        token,
-        row.body,
-        { autoPublish: true, replyControl },
-        call,
+      const created = await publishOnce(ctx, row, clock, call, (c) =>
+        createTextPost(token, row.body, { autoPublish: true, replyControl }, c),
       );
+      if (!created) return "stop";
       // 成功した result_ids は「次へ進む前に」保存する（二重投稿防止。SPEC §8.3）
       const ids = [created.id];
       const rootPublishedAt = clock().toISOString();
@@ -529,7 +736,7 @@ async function runStep(
           resultIds: ids,
           rootPublishedAt,
           step: 2,
-          nextStepAt: new Date(nowMs + delayMs).toISOString(),
+          nextStepAt: afterDelay(),
         });
         return "stop";
       }
@@ -560,7 +767,8 @@ async function runStep(
       await failQueue(ctx, row, pre.message, null);
       return "continue";
     }
-    const published = await publishContainer(token, row.container_id!, call);
+    const published = await publishOnce(ctx, row, clock, call, (c) => publishContainer(token, row.container_id!, c));
+    if (!published) return "stop";
     const ids = [...resultIds, published.id];
     const rootPublishedAt = clock().toISOString();
     if (comments.length > 0) {
@@ -571,7 +779,7 @@ async function runStep(
         containerPolls: 0,
         mediaChildren: null,
         step: 2,
-        nextStepAt: new Date(nowMs + delayMs).toISOString(),
+        nextStepAt: afterDelay(),
       });
       return "stop";
     }
@@ -613,7 +821,8 @@ async function runStep(
     });
     if (prepared === "failed") return "continue";
     if (prepared === "wait") return "stop";
-    const published = await publishContainer(token, row.container_id!, call);
+    const published = await publishOnce(ctx, row, clock, call, (c) => publishContainer(token, row.container_id!, c));
+    if (!published) return "stop";
     const ids = [...resultIds, published.id];
     const cleared = { containerId: null, containerPolls: 0, mediaChildren: null } as const;
     if (hasNext) {
@@ -621,7 +830,7 @@ async function runStep(
         resultIds: ids,
         ...cleared,
         step: 2 + (index + 1) * (twoStep ? 3 : 1),
-        nextStepAt: new Date(nowMs + delayMs).toISOString(),
+        nextStepAt: afterDelay(),
       });
       return "stop";
     }
@@ -631,18 +840,16 @@ async function runStep(
   }
 
   if (!twoStep) {
-    const created = await createTextPost(
-      token,
-      text,
-      { autoPublish: true, replyToId: parent },
-      call,
+    const created = await publishOnce(ctx, row, clock, call, (c) =>
+      createTextPost(token, text, { autoPublish: true, replyToId: parent }, c),
     );
+    if (!created) return "stop";
     const ids = [...resultIds, created.id];
     if (hasNext) {
       await patchQueue(ctx.db, ctx, row.id, {
         resultIds: ids,
         step: row.step + 1,
-        nextStepAt: new Date(nowMs + delayMs).toISOString(),
+        nextStepAt: afterDelay(),
       });
       return "stop";
     }
@@ -713,7 +920,9 @@ async function runStep(
     await failQueue(ctx, row, "コメントの下ごしらえが見つかりませんでした", null);
     return "continue";
   }
-  const published = await publishContainer(token, row.container_id, call);
+  const containerId = row.container_id;
+  const published = await publishOnce(ctx, row, clock, call, (c) => publishContainer(token, containerId, c));
+  if (!published) return "stop";
   const ids = [...resultIds, published.id];
   if (hasNext) {
     await patchQueue(ctx.db, ctx, row.id, {
@@ -721,7 +930,7 @@ async function runStep(
       containerId: null,
       containerPolls: 0,
       step: row.step + 1,
-      nextStepAt: new Date(nowMs + delayMs).toISOString(),
+      nextStepAt: afterDelay(),
     });
     return "stop";
   }

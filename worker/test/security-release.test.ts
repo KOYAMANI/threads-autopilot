@@ -1,6 +1,6 @@
 import { env } from "cloudflare:test";
 import { beforeEach, expect, it } from "vitest";
-import { api, registerUser, testDb, insertAccount } from "./helpers";
+import { api, registerUser, testDb, insertAccount, mockToken } from "./helpers";
 import { createApp } from "../src/app";
 import { encrypt, sha256Hex } from "../src/lib/crypto";
 import { signToken } from "../src/lib/session";
@@ -145,7 +145,28 @@ it("the minutely cron waits inside its minute for the next thread step instead o
   expect(await status(second)).toBe("done");
   // 次の cron の分は、その cron に任せる
   expect(await status(late)).toBe("pending");
-  expect(waits).toEqual([20_500]);
+  // 次の時刻まで待つ（4つの係がそれぞれ待つので、最初の待ちだけを見る）
+  expect(waits[0]).toBe(20_300);
+});
+it("the minutely cron sends a post that comes due during its minute at that time, not at the next cron", async () => {
+  // 本番の cron は毎分 50 秒台に起きる。9:00:00 の予約を 8:59:53 の cron が 9:00:00 に出す
+  let now = Date.parse("2026-12-10T23:59:53.000Z");
+  const user = await registerUser();
+  const accountId = await insertAccount({ userId: user.userId, token: mockToken(crypto.randomUUID()) });
+  await testDb().run("UPDATE accounts SET settings_json=? WHERE id=?", JSON.stringify({ minGapMin: 0 }), accountId);
+  const id = crypto.randomUUID();
+  const due = "2026-12-11T00:00:00.000Z";
+  await testDb().run(
+    "INSERT INTO queue(id,account_id,body,status,source,scheduled_at,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)",
+    id, accountId, "定刻に出す投稿", "scheduled", "manual", due, due, due,
+  );
+  const waits: number[] = [];
+  // 偽の時計では待ちが一瞬で終わり、ほかの係の待ちが時計を進めてしまうので、係は1つで見る
+  await runDuePublishes(env, { start: now, clock: () => now, sleep: async (ms) => { waits.push(ms); now += ms; }, concurrency: 1 });
+  const row = await testDb().first<{ status: string; root_published_at: string }>("SELECT status, root_published_at FROM queue WHERE id=?", id);
+  expect(waits).toEqual([7_300]);
+  expect(row?.status).toBe("done");
+  expect(Date.parse(row!.root_published_at) - Date.parse(due)).toBeLessThan(2_000);
 });
 it("logout removes only the current device push registration; AI deletion clears server key", async () => {
   const a = await registerUser(),
@@ -329,4 +350,32 @@ it("maintenance stops API writes before user data changes", async () => {
   expect(
     await testDb().first("SELECT id FROM sources WHERE user_id=?", a.userId),
   ).toBeNull();
+});
+it("parallel publish workers take different accounts at once, and never two jobs of one account", async () => {
+  const now = new Date("2026-12-10T00:00:00.000Z");
+  const u = await registerUser();
+  const a = await insertAccount({ userId: u.userId });
+  const b = await insertAccount({ userId: u.userId });
+  for (const accountId of [a, a, b]) await enqueueJob(makeJobContext(env, { now }), "publish", { accountId, force: true });
+  let active = 0, peak = 0;
+  const seen: string[] = [];
+  const slow = async (_ctx: unknown, job: { accountId: string | null }) => {
+    active++; peak = Math.max(peak, active); seen.push(job.accountId!);
+    await new Promise((r) => setTimeout(r, 30));
+    active--;
+  };
+  const one = () => runJobs(makeJobContext(env, { now }), { publish: slow }, undefined, ["publish"], 1);
+  const results = await Promise.all([one(), one(), one()]);
+  expect(peak).toBe(2);
+  expect(results.filter((r) => r.processed === 1)).toHaveLength(2);
+  expect(new Set(seen)).toEqual(new Set([a, b]));
+});
+it("the minutely cron stops taking new publish jobs before the D1 per-invocation query limit", async () => {
+  const now = Date.parse("2026-12-10T00:00:00.000Z");
+  const u = await registerUser();
+  const a = await insertAccount({ userId: u.userId });
+  const id = (await enqueueJob(makeJobContext(env, { now: new Date(now) }), "publish", { accountId: a, force: true }))!;
+  // 前半ですでに上限近くまで使っていたら、新しいジョブは取らずに次の cron に回す
+  await runDuePublishes(env, { start: now, clock: () => now, sleep: async () => {}, usedQueries: 990 });
+  expect((await testDb().first<{ status: string }>("SELECT status FROM jobs WHERE id=?", id))?.status).toBe("pending");
 });

@@ -13,12 +13,15 @@ export type ThreadsError = {
   message: string;
   userMsg?: string;
   raw: string;
+  /** HTTP の状態コード。502 なのに本文が `code:4` などのとき、公開されたか分からない応答を見分けるため */
+  httpStatus?: number;
 };
 
 export class ThreadsApiError extends Error {
   readonly code: number;
   readonly subcode?: number;
   readonly raw: string;
+  readonly httpStatus?: number;
 
   constructor(e: ThreadsError) {
     super(e.message);
@@ -26,6 +29,7 @@ export class ThreadsApiError extends Error {
     this.code = e.code;
     if (e.subcode !== undefined) this.subcode = e.subcode;
     this.raw = e.raw;
+    if (e.httpStatus !== undefined) this.httpStatus = e.httpStatus;
   }
 
   toThreadsError(): ThreadsError {
@@ -85,7 +89,7 @@ export function parseThreadsError(status: number, bodyText: string): ThreadsErro
   } catch {
     // JSON でないときは本文をそのまま原文にする
   }
-  const e: ThreadsError = { code, message, raw: redact(bodyText.slice(0, 1000)) };
+  const e: ThreadsError = { code, message, raw: redact(bodyText.slice(0, 1000)), httpStatus: status };
   if (subcode !== undefined) e.subcode = subcode;
   return e;
 }

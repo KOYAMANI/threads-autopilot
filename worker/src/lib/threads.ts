@@ -42,6 +42,8 @@ export type CallOptions = {
   /** テストで時刻・待機を差し替えるための注入点 */
   now?: number;
   sleep?: (ms: number) => Promise<void>;
+  /** 1回の呼び出しで応答を待つ上限。既定は REQUEST_TIMEOUT_MS。公開は長めに待つ（DECISIONS 2026-12-17） */
+  timeoutMs?: number;
 };
 
 function toQuery(params: ThreadsParams): URLSearchParams {
@@ -117,7 +119,8 @@ export async function call(
     // 必ず timeout で落ち、ジョブの失敗回数だけが増えていた（2026-10-21）
     const remainingBudgetMs = budget.timeMs.limit - budget.timeMs.elapsed;
     if (remainingBudgetMs < MIN_REQUEST_MS) throw new BudgetExceeded("timeMs", budget.timeMs.elapsed, budget.timeMs.limit);
-    const remainingMs = Math.min(REQUEST_TIMEOUT_MS, remainingBudgetMs);
+    const timeoutMs = options.timeoutMs ?? REQUEST_TIMEOUT_MS;
+    const remainingMs = Math.min(timeoutMs, remainingBudgetMs);
     // Never follow a redirect: it would carry the bearer token to another host.
     // Workers rejects redirect:"error" ("follow" | "manual" only), so take the
     // 3xx back with "manual" and fail it here instead.
@@ -126,7 +129,7 @@ export async function call(
       res = await fetch(url, { method, headers, redirect: "manual", signal: AbortSignal.timeout(remainingMs) });
     } catch (e) {
       // 予算のほうが先に尽きた timeout は失敗ではなく予算切れ。API 側の遅さ（15 秒）はそのまま投げて再試行に回す
-      if (remainingMs < REQUEST_TIMEOUT_MS && e instanceof Error && (e.name === "TimeoutError" || e.name === "AbortError")) {
+      if (remainingMs < timeoutMs && e instanceof Error && (e.name === "TimeoutError" || e.name === "AbortError")) {
         throw new BudgetExceeded("timeMs", budget.timeMs.elapsed, budget.timeMs.limit);
       }
       throw e;
@@ -144,12 +147,14 @@ export async function call(
           code: res.status,
           message: "応答をJSONとして読めませんでした",
           raw: redact(bodyText.slice(0, 1000)),
+          httpStatus: res.status,
         });
       }
     }
 
     lastError = parseThreadsError(res.status, bodyText);
-    if (!isRateLimit(lastError) || attempt === RETRY_DELAYS_MS.length) break;
+    // 5xx は本文がレート制限でも、受け付けたかどうか分からない。同じ投稿を送り直さない（DECISIONS 2026-12-17）
+    if (!isRateLimit(lastError) || res.status >= 500 || attempt === RETRY_DELAYS_MS.length) break;
     await sleep(RETRY_DELAYS_MS[attempt]!);
   }
 
